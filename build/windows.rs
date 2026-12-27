@@ -21,8 +21,9 @@ pub fn stage_ffmpeg_runtime(runtime_directory: &Path) {
     let out_directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     let profile_directory = out_directory
         .ancestors()
-        .nth(3)
-        .filter(|path| path.join("build").is_dir())
+        // Cargo can put the package name and hash in separate directories.
+        .find(|path| path.ends_with("build"))
+        .and_then(Path::parent)
         .unwrap_or_else(|| {
             panic!(
                 "unexpected Cargo OUT_DIR layout: {}",
