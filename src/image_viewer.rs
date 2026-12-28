@@ -1,12 +1,12 @@
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{ImageHrefResolver, ImageKind, Options, Tree},
+    usvg::{FontdbResolver, ImageHrefResolver, ImageKind, Options, Resolvers, Tree},
 };
 use sha2::{Digest, Sha256};
 use vivid_protocol::messages::LaneClass;
@@ -105,7 +105,8 @@ impl AssetBudget {
     }
 }
 
-static SVG_FONT_DATABASE: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+/// Shared by every document; system fonts load when SVG text first needs one.
+static SVG_FONTS: LazyLock<FontdbResolver> = LazyLock::new(FontdbResolver::system);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplaySize {
@@ -644,20 +645,24 @@ fn parse_svg_tree(
     let expanded = expand_svg(encoded)?;
     AssetBudget::charge(&budget.bytes, expanded.len() as u64, MAX_ENCODED_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SVG asset budget exhausted"))?;
-    let options = svg_options(root, resource_directory, depth, budget);
-    Tree::from_data(&expanded, &options).map_err(io::Error::other)
+    let options = Options {
+        resources_dir: Some(resource_directory.to_path_buf()),
+        ..Options::default()
+    };
+    let resolvers = svg_resolvers(root, resource_directory, depth, budget);
+    Tree::from_data(&expanded, &options, &resolvers).map_err(io::Error::other)
 }
 
-fn svg_options(
+fn svg_resolvers(
     root: &Path,
     resource_directory: &Path,
     depth: u8,
     budget: Arc<AssetBudget>,
-) -> Options<'static> {
+) -> Resolvers<'static> {
     let confined_root = root.to_path_buf();
     let current_directory = resource_directory.to_path_buf();
     let string_budget = budget.clone();
-    let resolve_string = Box::new(move |href: &str, _options: &Options| {
+    let resolve_string = Box::new(move |href: &str, _: &Options, _: &Resolvers<'_>| {
         if depth >= MAX_NESTED_SVG_DEPTH {
             return None;
         }
@@ -686,10 +691,9 @@ fn svg_options(
     });
     let data_root = root.to_path_buf();
     let data_directory = resource_directory.to_path_buf();
-    Options {
-        resources_dir: Some(resource_directory.to_path_buf()),
-        image_href_resolver: ImageHrefResolver {
-            resolve_data: Box::new(move |mime, data, options| {
+    Resolvers {
+        image_href: ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, options, resolvers| {
                 budget.encoded(&data)?;
                 if mime == "image/svg+xml" {
                     if depth >= MAX_NESTED_SVG_DEPTH {
@@ -705,23 +709,12 @@ fn svg_options(
                     .ok()
                     .map(ImageKind::SVG);
                 }
-                ImageHrefResolver::default_data_resolver()(mime, data, options)
+                ImageHrefResolver::default_data_resolver()(mime, data, options, resolvers)
             }),
             resolve_string,
         },
-        fontdb: svg_font_database(),
-        ..Options::default()
+        font: &*SVG_FONTS,
     }
-}
-
-fn svg_font_database() -> Arc<resvg::usvg::fontdb::Database> {
-    SVG_FONT_DATABASE
-        .get_or_init(|| {
-            let mut database = resvg::usvg::fontdb::Database::new();
-            database.load_system_fonts();
-            Arc::new(database)
-        })
-        .clone()
 }
 
 fn confined_resource_path(root: &Path, current: &Path, href: &str) -> Option<std::path::PathBuf> {
@@ -1221,6 +1214,52 @@ mod tests {
         .unwrap();
 
         assert_eq!(image.rgba, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn svg_text_uses_system_fonts_in_root_and_nested_documents() {
+        use resvg::usvg::fontdb::{Database, Family, Query};
+
+        let mut fonts = Database::new();
+        fonts.load_system_fonts();
+        let default_font = Query {
+            families: &[Family::Serif],
+            ..Query::default()
+        };
+        if fonts.query(&default_font).is_none() {
+            eprintln!("skipped: no default system font is installed");
+            return;
+        }
+
+        let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text x="4" y="32" font-size="32">H</text></svg>"#;
+        let directory = TemporaryDirectory::new();
+        std::fs::write(directory.path().join("text.svg"), text).unwrap();
+        let encoded = text
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace('"', "%22");
+        let nest = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="{href}" width="40" height="40"/></svg>"#
+            )
+        };
+
+        for (source, document) in [
+            ("root", text.to_owned()),
+            ("file", nest("text.svg")),
+            ("data URL", nest(&format!("data:image/svg+xml,{encoded}"))),
+        ] {
+            let image = render_temporary_svg(&directory, document.as_bytes()).unwrap();
+            assert!(
+                image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] != 0),
+                "{source} text drew nothing"
+            );
+        }
     }
 
     #[test]
