@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("vivi: {}", playback_ui::safe_text(&error.to_string()));
+            eprintln!("vyu: {}", playback_ui::safe_text(&error.to_string()));
             ExitCode::FAILURE
         }
     }

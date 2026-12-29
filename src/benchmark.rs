@@ -36,9 +36,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
-#[ignore = "opt-in benchmark: VIVI_BENCH_MEDIA selects the local fixture"]
+#[ignore = "opt-in benchmark: VYU_BENCH_MEDIA selects the local fixture"]
 fn inspect_and_demux() {
-    let path = std::env::var_os("VIVI_BENCH_MEDIA")
+    let path = std::env::var_os("VYU_BENCH_MEDIA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "../medias/under_attack.webm".into());
     for phase in ["inspection", "video-demux"] {

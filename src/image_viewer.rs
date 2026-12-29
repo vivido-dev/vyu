@@ -829,7 +829,7 @@ mod tests {
         fn new() -> Self {
             let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
-                .join(format!("vivi-svg-test-{}-{sequence}", std::process::id()));
+                .join(format!("vyu-svg-test-{}-{sequence}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -926,7 +926,7 @@ mod tests {
         presenter.update_metrics(7, 80, 24, (8, 16));
         let secret = presenter.issue_pane_capability(7).unwrap();
         let mut producer = test_producer_endpoint(endpoint, &secret);
-        producer.producer_name = "vivi-image-retention-test".into();
+        producer.producer_name = "vyu-image-retention-test".into();
         let mut session = vivid_sdk::Session::connect(producer).unwrap();
         let session_id = session.info().session_id;
         let context_id = session.info().root_context_id;
@@ -1027,7 +1027,7 @@ mod tests {
         let session = vivid_sdk::Session::connect(test_producer(&presenter)).unwrap();
         let mut client = VividClient::from_session(session);
         let config = <Config as clap::Parser>::try_parse_from([
-            "vivi",
+            "vyu",
             "--control-endpoint",
             "unused",
             "--preview",

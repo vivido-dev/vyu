@@ -147,7 +147,7 @@ impl Running {
                 mut blank,
                 mut pane,
             } = prepared;
-            let config = Config::try_parse_from(["vivi", path.to_str().unwrap()]).unwrap();
+            let config = Config::try_parse_from(["vyu", path.to_str().unwrap()]).unwrap();
             let info = AudioDemuxer::inspect(&path).unwrap();
             let ui = PlaybackUi::pane(&commands, info.duration_us);
             stream_with_controls(
@@ -416,7 +416,7 @@ fn explicit_seek_overrides_the_retired_clock_before_replacement_media_opens() {
     state.volume_percent = 150;
     let mut replacement = NativeVectorHost::attach_replacement(presenter.clone(), "").unwrap();
     replacement.set_visible(1, true).unwrap();
-    let config = Config::try_parse_from(["vivi", path.to_str().unwrap()]).unwrap();
+    let config = Config::try_parse_from(["vyu", path.to_str().unwrap()]).unwrap();
     assert!(
         recovery::recover(
             &config,

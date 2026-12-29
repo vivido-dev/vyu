@@ -174,7 +174,7 @@ def trial(args, root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ["vivido", "vivi", "media", "peer-vivi", "peer-media"]:
+    for option in ["vivido", "vyu", "media", "peer-vyu", "peer-media"]:
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument(
         "--seek-media", type=Path, help="replacement file reopened by the local decoder at 7 s"
@@ -197,10 +197,10 @@ if __name__ == "__main__":
     if args.midstream and (args.missing or args.seek_media):
         parser.error("--midstream exercises a single source with an available decoder")
     args.vivido = args.vivido.resolve()
-    args.vivi = args.vivi.resolve()
-    args.peer_vivi = args.peer_vivi.resolve()
+    args.vyu = args.vyu.resolve()
+    args.peer_vyu = args.peer_vyu.resolve()
     args.peer_media = args.peer_media.resolve()
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vivi-dec-") as work:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vyu-dec-") as work:
         root = Path(work)
         args.sampler = compile_output_sampler(root)
         print(json.dumps(trial(args, root)))

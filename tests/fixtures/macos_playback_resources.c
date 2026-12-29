@@ -35,10 +35,10 @@ int main(int argc, char **argv) {
             // A thread may retire in the middle of the snapshot. Retry the complete sample.
             return 1;
         }
-        writers += strcmp(thread.pth_name, "vivi-media") == 0;
+        writers += strcmp(thread.pth_name, "vyu-media") == 0;
         readers += strncmp(thread.pth_name, "vivid-track-reader-", strlen("vivid-track-reader-")) == 0;
         connections += strcmp(thread.pth_name, "vivid-1.5-connection") == 0;
-        audio_workers += strcmp(thread.pth_name, "vivi-audio") == 0;
+        audio_workers += strcmp(thread.pth_name, "vyu-audio") == 0;
     }
     printf("{\"fds\":%zu,\"sockets\":%zu,\"threads\":%zu,\"writers\":%zu,"
            "\"readers\":%zu,\"audio_workers\":%zu,\"connections\":%zu}\n",

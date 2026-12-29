@@ -381,7 +381,7 @@ impl RecoveryAttempt {
         let cancelled = stop.clone();
         let path = path.to_owned();
         thread::Builder::new()
-            .name("vivi-recovery-lookahead".into())
+            .name("vyu-recovery-lookahead".into())
             .spawn(move || {
                 let result = (|| {
                     let mut demuxer = VideoDemuxer::open(&path)?;
@@ -2541,7 +2541,7 @@ fn spawn_presenter_audio(
     let worker_pause = pause.clone();
     let path = path.to_path_buf();
     let worker = thread::Builder::new()
-        .name("vivi-audio".into())
+        .name("vyu-audio".into())
         .spawn(move || {
             let result = stream_audio(
                 &path,
@@ -4014,7 +4014,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview.webm");
         for (options, audio_expected) in [(&[][..], true), (&["--mute"][..], false)] {
             let config = <Config as clap::Parser>::try_parse_from(
-                ["vivi", "--preview"]
+                ["vyu", "--preview"]
                     .into_iter()
                     .chain(options.iter().copied())
                     .chain(["preview.webm", "48", "20"]),

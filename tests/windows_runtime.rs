@@ -4,11 +4,9 @@ use std::fs;
 use std::path::Path;
 
 #[test]
-fn cargo_build_stages_ffmpeg_runtime_beside_vivi() {
-    let binary = Path::new(env!("CARGO_BIN_EXE_vivi"));
-    let output_directory = binary
-        .parent()
-        .expect("Vivi binary has no parent directory");
+fn cargo_build_stages_ffmpeg_runtime_beside_vyu() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_vyu"));
+    let output_directory = binary.parent().expect("Vyu binary has no parent directory");
     let names: Vec<_> = fs::read_dir(output_directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

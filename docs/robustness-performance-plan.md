@@ -1,6 +1,6 @@
-# Vivi correctness, robustness and performance plan
+# Vyu correctness, robustness and performance plan
 
-Audit date: 2026-09-08. Scope: current vivi, its Vivid 1.5 integration, and playback through
+Audit date: 2026-09-08. Scope: current vyu, its Vivid 1.5 integration, and playback through
 remote vvmux reached with vvssh. The findings below describe the audit baseline. Implementation and verification results are
 recorded in [implementation-results.md](implementation-results.md). Installed binaries were not replaced.
 
@@ -16,14 +16,14 @@ exposed deployment skew and loss of the remote-audio policy flag inside vvmux.
 `video_player.rs:732–755` sends catch-up and ordinary video synchronously from the loop that
 consumes UI commands. `audio_streamer.rs:316` does the same for audio-only playback.
 The SDK's `channel.rs:849–890` can wait indefinitely for flow, followed by blocking transport I/O.
-A paused or stalled downstream hop can therefore prevent vivi from consuming resume, seek or quit.
+A paused or stalled downstream hop can therefore prevent vyu from consuming resume, seek or quit.
 Checking credit before a paused pre-roll send does not guarantee that the subsequent write cannot
 block. The separate input thread queues commands but cannot execute them.
 
 Startup is only partly isolated: `finish_send_while_observing_start` at
 `video_player.rs:2252` waits on a freshly spawned sender, does not consume UI commands, and drops
 its join handle on observation errors or timeout without first cancelling/joining the sender.
-Audio shutdown/seek also joins workers with no native demux deadline. Vivi does not retain the
+Audio shutdown/seek also joins workers with no native demux deadline. Vyu does not retain the
 current SDK's `Session::cancel_handle()` for an independent shutdown path.
 
 **Change:** keep control/input on a responsive coordinator; use persistent, independently bounded
@@ -42,7 +42,7 @@ pause/resume can thus introduce clock jumps, skips or late video even if the UI 
 
 Vivid 1.5 explicitly makes active audio the master clock and says PLAY's OK means admission,
 not playback started. SDK `TrackStatus` already exposes playback state, current-generation
-last-decoded/last-presented PTS and presentation IDs; vivi currently ignores that information for
+last-decoded/last-presented PTS and presentation IDs; vyu currently ignores that information for
 its timeline. A relay's virtual admission is also not proof that physical output has started.
 
 **Change:** use generation-qualified presenter observations for authoritative paused/resumed
@@ -75,7 +75,7 @@ Handle positioning failures explicitly and make every continuation generation-qu
 `vvmux/src/platform/unix.rs:296–305` scrubs all inherited `VIVID_*` variables, including
 `VIVID_REMOTE`. Pane setup (`vvmux/src/session.rs:12871–12884`) reissues its own endpoint and
 credential but does not restore the remote policy. The reproduction pane printed
-`remote_policy=unset`. Vivi (`video_player.rs:416–449`, `main.rs:100–123`) relies on that flag
+`remote_policy=unset`. Vyu (`video_player.rs:416–449`, `main.rs:100–123`) relies on that flag
 to prevent CPAL fallback. A failed audio negotiation in remote vvmux can therefore try to open an
 audio device on the remote machine.
 
@@ -83,7 +83,7 @@ audio device on the remote machine.
 reattach, rather than an accidental inherited environment value. Conservatively disable local
 fallback in gateway/vvmux contexts unless explicitly selected. Keep local direct CPAL fallback.
 Do not preserve stale outer endpoints, credentials or anchor framing just to keep this flag.
-Update vvmux pane policy and vivi together; vvssh already sets `VIVID_REMOTE=1` on its shell.
+Update vvmux pane policy and vyu together; vvssh already sets `VIVID_REMOTE=1` on its shell.
 
 ### F5 — P1: send-error recovery still skips to the next GOP
 
@@ -167,7 +167,7 @@ inspection against file identity/content changes. Profile before larger architec
 
 ### F11 — P2: checked-in build and compatibility guidance lag the current stack
 
-`cargo test --offline --locked --all-targets` fails because vivi's lockfile lacks the current SDK
+`cargo test --offline --locked --all-targets` fails because vyu's lockfile lacks the current SDK
 dependency graph. `AGENTS.md` and the migration guide still defer vvmux integration even though
 vvmux now implements 1.5. The current README also describes binary trace connections, while the
 current shared stack uses bounded metadata-oriented tracing.
@@ -182,7 +182,7 @@ Local source baseline:
 
 | Component | Revision |
 |---|---|
-| vivi 0.3.2 | `51385f5` |
+| vyu 0.3.2 | `51385f5` |
 | vivid_protocol 1.5.7 | `02d62e9` |
 | vivid_sdk 1.5.6 | `888538f` |
 | vivid_gateway | `959ebed` |
@@ -203,19 +203,19 @@ cycle. This is a verification target, not a demonstrated current gateway defect.
 Vivido's group controls need a focused contract test: `vivido/src/vivid/mod.rs:3371,3421–3428,
 3448–3456` changes scene group state but controls a physical audio output only when the named
 track itself owns that output. A video-addressed PAUSE on a linked surface can therefore freeze
-scene state without stopping its audio device. Vivi normally names audio for ordinary pause;
+scene state without stopping its audio device. Vyu normally names audio for ordinary pause;
 its seek/recovery helpers also name video. Test and fix group-wide physical output dispatch in
 Vivido if confirmed by that regression, rather than scattering producer workarounds.
 
 ## Remote reproduction
 
 Used the user-provided `vvssh -p 3333 192.168.2.157`, then a separate remote vvmux session named
-`vivi-audit-0908`, with `~/github/vivido-private/medias/under_attack.webm`.
-The remote binaries were not on PATH, so the verified `target/release/vivi` and
-`target/release/vvmux` paths were used. They identify as vivi 0.3.1 and vvmux 0.4.3 and have
+`vyu-audit-0908`, with `~/github/vivido-private/medias/under_attack.webm`.
+The remote binaries were not on PATH, so the verified `target/release/vyu` and
+`target/release/vvmux` paths were used. They identify as vyu 0.3.1 and vvmux 0.4.3 and have
 September 1 timestamps. Their exact build revisions are not embedded/verified.
 
-Remote checkouts: vivi `39c07e2`, vvmux `99a8484`, SDK `d6dd00a`, gateway `0012383`, protocol
+Remote checkouts: vyu `39c07e2`, vvmux `99a8484`, SDK `d6dd00a`, gateway `0012383`, protocol
 `e42a8dd`. They predate the current local SDK/gateway/vvmux robustness work. Nothing was deployed,
 pulled, rebuilt or edited on the remote host.
 
@@ -231,7 +231,7 @@ and dedicated local Vivido/vvssh window were closed after testing.
 
 ## Implementation sequence
 
-1. **Make a trustworthy baseline.** Refresh vivi's lockfile and guidance; add versioned diagnostics.
+1. **Make a trustworthy baseline.** Refresh vyu's lockfile and guidance; add versioned diagnostics.
    Build the current stack consistently in a separate staging location for direct, local-vvmux,
    vvssh-direct and vvssh-remote-vvmux comparison. Do not overwrite installed tools during diagnosis.
 2. **Establish regression coverage before playback restructuring.** Add a fixture harness for

@@ -1,4 +1,4 @@
-# Vivi playback implementation results
+# Vyu playback implementation results
 
 Date: 2026-09-08. Implements the [audit plan](robustness-performance-plan.md) against Vivid 1.5.
 Changes are in the working trees; installed applications and the remote checkout were not replaced.
@@ -42,7 +42,7 @@ Changes are in the working trees; installed applications and the remote checkout
 
 No Vivid wire assignment or profile changed. Full owner/context/surface/track/channel identities
 remain authoritative. Deploying these playback fixes requires rebuilding the affected SDK,
-gateway, vvmux and physical Vivido presenter together with vivi; updating vivi alone cannot fix
+gateway, vvmux and physical Vivido presenter together with vyu; updating vyu alone cannot fix
 an older physical presenter or remove missing position feedback in an older gateway.
 
 ## Verification
@@ -51,7 +51,7 @@ macOS socket tests ran with socket creation allowed. All-feature, all-target res
 
 | Project | Passed | Ignored |
 | --- | ---: | ---: |
-| vivi | 76 | 1 opt-in benchmark |
+| vyu | 76 | 1 opt-in benchmark |
 | vivid_sdk | 161 | 0 |
 | vivid_gateway | 26 | 0 |
 | vvmux workspace | 601 | 0 |
@@ -64,7 +64,7 @@ existing host-method-registration test failed once under parallel execution; the
 and full serial suite passed. Windows-only tests do not execute on this host.
 
 The user-authorized Linux staging directory is `/tmp/vivi-plan-20260908/` on the supplied host.
-Linux release builds and all-target/all-feature vivi tests pass against that host's FFmpeg 8
+Linux release builds and all-target/all-feature vyu tests pass against that host's FFmpeg 8
 libraries (avformat 62.3.100, avcodec 62.11.100, avutil 60.8.100, swresample 6.1.100). Its existing checkout and installed binaries remain untouched.
 
 ### Physical playback
@@ -107,7 +107,7 @@ These fixture checks use generated files outside the user's media directory.
 
 ### Allocation benchmark
 
-Release builds, same AV1/Opus fixture, one warmup and five measured iterations. Baseline is vivi
+Release builds, same AV1/Opus fixture, one warmup and five measured iterations. Baseline is vyu
 `51385f5`, built in a separate temporary copy. Allocation counters cover Rust allocations on the
 measured thread; `/usr/bin/time -l` supplies native-inclusive process peak RSS.
 
@@ -138,7 +138,7 @@ On the 400 ms long-GOP H.264/AAC route this exposed a presenter watchdog that co
 pre-roll toward its device timeout. The audio output now starts that interval when enabled.
 
 On Debian 13 arm64, delaying the first replacement audio packet at the final picture caused
-Vivi to exit a paused seek successfully before audio was ready. Vivi now sends video EOS once
+Vyu to exit a paused seek successfully before audio was ready. Vyu now sends video EOS once
 and waits on that generation for linked output. To exercise the race, run
 `tests/delayed_playback.py` with `--paused-eof-pts-us`, `--delay-eof-audio`,
 `--trace-control` and `--seek-peer`. Set the EOF argument to the last video frame's exact PTS.
@@ -152,7 +152,7 @@ presenter descriptor. The Linux fixture can place Pause inside the query/reply i
 
 Use `--disconnect-seek` to close a private test connection at a selected seek boundary.
 For `open-video` and `open-audio`, `--after-accept` withholds a positive opening reply and
-`--disconnect-retry` also drops the retry. On a single disconnect Vivi now advances only the
+`--disconnect-retry` also drops the retry. On a single disconnect Vyu now advances only the
 affected lane, reopens it once, and keeps the linked seek on its existing surface and media
 epoch. A second seek exercises the resulting unequal lane generations. If both openings fail,
 video can continue without the audio lane, while failure of the primary video lane retires
@@ -160,12 +160,12 @@ the affected producer.
 
 On macOS, `--resource-check` alternates failed bulk and realtime connections across repeated
 paused seeks in one producer. It samples the native file descriptors, sockets and named workers
-of Vivi and the private presenter's connection handlers after linked playback resumes. The peer
+of Vyu and the private presenter's connection handlers after linked playback resumes. The peer
 must keep its original bindings. This exposed a Vivido video reader waiting for an old picture
 against the replacement channel's clock. Vivido now checks the generation during both scene
-and linked-audio waits. Vivi names its audio sender so the sampler can count it independently.
+and linked-audio waits. Vyu names its audio sender so the sampler can count it independently.
 
-Vivi sizes its video byte window for the inspected catch-up bitrate over the declared latency
+Vyu sizes its video byte window for the inspected catch-up bitrate over the declared latency
 horizon and reserves the linked audio allowance. On the seven-second-GOP H.264/AAC fixture at
 400 ms RTT, the presenter granted 46,735 video bytes per window, up from 26,728, with the same
 50-record limit. All six alternating bulk and realtime recoveries met the eight-second deadline.
@@ -175,18 +175,18 @@ The macOS `--demux-fault` trial holds the audio FLUSH of a linked seek to 20 sec
 With `audio-reopen`, the fixture withdraws a private filename before FFmpeg opens the
 replacement audio demuxer. Both H.264/AAC and VP9/Opus continued on the original video
 track and surface. With `video-read`, the fixture shortens a private H.264/MP4 copy inside
-the key packet needed for pre-roll. Vivi rejected the incomplete access unit, exited with
+the key packet needed for pre-roll. Vyu rejected the incomplete access unit, exited with
 status 1 and released the affected session. All twelve trials passed at 0, 50, 150 and
 400 ms RTT. The peer kept its original bindings and advanced both while the seek was held
 and after cleanup.
 
 On the intact 400 ms H.264 control, a synchronous clock query after Resume stalled video delivery.
-Three of five runs exceeded the 80 ms A/V limit. Vivi now uses one read-only clock observation
+Three of five runs exceeded the 80 ms A/V limit. Vyu now uses one read-only clock observation
 per session and keeps feeding the decoder until the reply arrives. All eleven integrated controls
 passed. Four repeats at 400 ms measured 22.666–45.000 ms of audio lead. Six alternating lane
 recoveries restored the original worker and descriptor counts.
 
-On macOS arm64, Vivi built against FFmpeg 5.1.10, 6.1.6 and 7.1.5 and passed the default
+On macOS arm64, Vyu built against FFmpeg 5.1.10, 6.1.6 and 7.1.5 and passed the default
 suite on each. The resampler now passes the two owned channel layouts using pointers accepted
 by all three header versions. A generated 10 ms mono clip produced exactly 480 stereo frames
 at 48 kHz and returned audible samples after a seek. The embedded-presenter suite passed on
@@ -198,7 +198,7 @@ Vivido presenter. Both codecs held the exact 20 s target. Losing the audio sourc
 video track, and a truncated H.264 pre-roll packet retired only its owner.
 
 The `--demux-fault audio-seek` fixture switches the replacement audio input to a finite Ogg/Opus
-pipe during a held seek. Vivi now distinguishes FFmpeg's illegal-seek error at `av_seek_frame`
+pipe during a held seek. Vyu now distinguishes FFmpeg's illegal-seek error at `av_seek_frame`
 as `NotSeekable`. At 0, 50, 150 and 400 ms RTT, all four producer versions (5, 6, 7 and 9)
 continued video on the original surface and node. The peer kept the same bindings and advanced
 both during the hold and after cleanup.
@@ -218,7 +218,7 @@ The peer kept its bindings and advanced during the hold and after cleanup. All 1
 using playlists with declared durations passed at 0 and 400 ms RTT.
 
 On the direct macOS route, local audio decoder setup used to terminate a playable video when
-a seek reopened an audio codec absent from the producer’s FFmpeg build. Vivi now preserves
+a seek reopened an audio codec absent from the producer’s FFmpeg build. Vyu now preserves
 video if optional local audio cannot open, including on seek and track replacement.
 The two-owner [local decoder fixture](../tests/local_decoder.py) exercised startup and
 playing and paused seeks on FFmpeg 5.1.10, 6.1.6, 7.1.5 and 9.0.1. It measured CoreAudio
@@ -237,16 +237,16 @@ advanced its original audio and video streams for a second after affected-owner 
 
 The [presenter admission fixture](../tests/presenter_decoder.py) also ran with two macOS
 presenters built from the same Vivido revision against different FFmpeg 9.0.1 decoder sets.
-Vivi refused a missing HEVC decoder. When the presenter lacked AAC or 24-bit PCM, Vivi used
+Vyu refused a missing HEVC decoder. When the presenter lacked AAC or 24-bit PCM, Vyu used
 local CoreAudio if allowed. With local fallback disabled it reported the policy and exited.
 The independent VP9/Opus owner retained its bindings after each refusal.
 
 On the direct macOS route, a damaged AAC sample retired the presenter audio track.
 Seeking to a clean point reopened audio and retained the video track and scene.
 A damaged VP9 picture triggered a decoder reset on the original and replayed video
-generations. Vivi now keeps one keyframe pending during repeated rejection and services
+generations. Vyu now keeps one keyframe pending during repeated rejection and services
 input while it waits. A later keyframe permits one coordinated forward seek. If the
-last group becomes readable again, Vivi discards stale buffered bytes on its open input
+last group becomes readable again, Vyu discards stale buffered bytes on its open input
 and retries both tracks at the recovery position. [Two-window reset fixture](../tests/presenter_video_reset.py)
 
 Linux distribution builds for these versions,

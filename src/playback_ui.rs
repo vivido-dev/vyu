@@ -230,7 +230,7 @@ impl PaneInput {
         let visible = Arc::new(AtomicBool::new(true));
         let (queue, shown) = (commands.clone(), visible.clone());
         thread::Builder::new()
-            .name("vivi-pane-input".into())
+            .name("vyu-pane-input".into())
             .spawn(move || {
                 pane_input_loop(io::stdin().lock(), &queue, &shown);
                 // Unblock a demuxer read so the coordinator sees the quit promptly.

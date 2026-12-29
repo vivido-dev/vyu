@@ -1,6 +1,6 @@
-# Migrating Vivi from Vivid 1.1 to 1.5
+# Migrating Vyu from Vivid 1.1 to 1.5
 
-Vivi 0.3 is a clean Vivid Protocol 1.5 cutover. It has no 1.1 parser, downgrade, environment alias,
+Vyu 0.3 is a clean Vivid Protocol 1.5 cutover. It has no 1.1 parser, downgrade, environment alias,
 or wire-compatible mode.
 
 ## Discovery and authentication
@@ -32,7 +32,7 @@ Recreating or recovering a track must not recreate the surface or node. Media ID
 increasing across channel generations; recovered video starts with a key unit and raster/image
 tracks start with complete content.
 
-Vivi requires `vivid-core-control-v1`, `terminal-surface-v1`, `live-media-v1`, `timed-media-v1`,
+Vyu requires `vivid-core-control-v1`, `terminal-surface-v1`, `live-media-v1`, `timed-media-v1`,
 and `observability-v1`. Visual surfaces use `generic-content-v1`.
 
 ## Traces and automation
@@ -42,6 +42,6 @@ names and diagnostics use surfaces, tracks, channels, absolute flow, activation,
 Tools that decoded 1.1 sources, tickets, feature IDs, credit records, or marker v2 must be updated;
 there are no compatibility projections.
 
-Current Vivid 1.5 `vvmux` carries Vivi locally and through `vvssh`. Use matching current SDK,
+Current Vivid 1.5 `vvmux` carries Vyu locally and through `vvssh`. Use matching current SDK,
 gateway, vvmux and Vivido builds for physical playback-position feedback. Persistent vvmux panes
 set `VIVID_AUDIO_FALLBACK=deny` independently of their attaching client’s inherited environment.

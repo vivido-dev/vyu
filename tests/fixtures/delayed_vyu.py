@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one Vivi child behind delayed, fragmented copies of its fixture pane's Unix endpoints."""
+"""Run one Vyu child behind delayed, fragmented copies of its fixture pane's Unix endpoints."""
 import argparse
 import asyncio
 import json
@@ -118,7 +118,7 @@ def prepare_demux_fault(mode, source, directory):
         return media, restore_seekable_source
 
     # The smoke driver seeks to 20 seconds. Shorten only a new copy inside the key packet
-    # that the H.264 demuxer needs for that seek, after Vivi has inspected the intact source.
+    # that the H.264 demuxer needs for that seek, after Vyu has inspected the intact source.
     shutil.copyfile(source, media)
     probe = subprocess.run([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "20%+#1",
@@ -203,7 +203,7 @@ class SeekGate:
 
 async def disconnect_after_accept(reader, gate, retry):
     # The positive reply starts with a record header (only the producer sends a preface).
-    # Drop it before Vivi sees acceptance. No reply body or media is needed.
+    # Drop it before Vyu sees acceptance. No reply body or media is needed.
     header = await asyncio.wait_for(reader.readexactly(24), 10)
     if int.from_bytes(header[4:6], "big") == 0x8008:
         gate.result["acceptances_withheld"] = gate.result.get("acceptances_withheld", 0) + 1
@@ -366,7 +366,7 @@ async def run(args):
         # Only the dedicated child's final CLI error is useful here. Never include endpoint
         # names or capability material from its inherited discovery and authentication environment.
         async for line in stream:
-            if line.startswith(b"vivi: "):
+            if line.startswith(b"vyu: "):
                 message = line.decode(errors="replace").strip()
                 for key, value in environment.items():
                     if key.startswith("VIVID_") and value:
@@ -374,15 +374,15 @@ async def run(args):
                 counters["producer_error"] = message[:512]
                 if args.trace_control or args.demux_fault:
                     # Record the worker's error class or transition stage, never peer error bodies.
-                    failure = re.fullmatch(r"vivi: presenter audio track [0-9]+ worker failed with ([A-Za-z]+)", message)
-                    stage = re.match(r"vivi: presenter audio track [0-9]+ could not (advance|open) (?:after|for) seek", message)
+                    failure = re.fullmatch(r"vyu: presenter audio track [0-9]+ worker failed with ([A-Za-z]+)", message)
+                    stage = re.match(r"vyu: presenter audio track [0-9]+ could not (advance|open) (?:after|for) seek", message)
                     if failure or stage:
                         key = "worker_" + failure[1] if failure else "seek_" + stage[1]
                         failures = counters.setdefault("audio_failures", {})
                         failures[key] = failures.get(key, 0) + 1
 
     process = None
-    with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp, ExitStack() as resources:
+    with tempfile.TemporaryDirectory(prefix="vyu-delay-", dir="/tmp") as temp, ExitStack() as resources:
         try:
             lane_gate = args.delay_eof_audio or args.resource_check or (gate and gate.kind in CLASSES)
             endpoints = {name: environment.get(f"VIVID_ENDPOINT_{name}") for name in CLASSES}
@@ -428,7 +428,7 @@ async def run(args):
                     return 2
             verbose = args.trace_control or args.demux_fault
             process = await asyncio.create_subprocess_exec(
-                args.vivi, *(["--verbose"] if verbose else []), "--fullscreen", media,
+                args.vyu, *(["--verbose"] if verbose else []), "--fullscreen", media,
                 env=environment, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds,
             )
             if args.resource_check:
@@ -475,7 +475,7 @@ if __name__ == "__main__":
     cli.add_argument("--demux-fault", choices=DEMUX_FAULTS)
     cli.add_argument("--after-accept", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
-    cli.add_argument("--vivi", type=Path, required=True)
+    cli.add_argument("--vyu", type=Path, required=True)
     cli.add_argument("--media", type=Path, required=True)
     cli.add_argument("--report", type=Path, required=True)
     options = cli.parse_args()

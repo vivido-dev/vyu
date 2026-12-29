@@ -53,7 +53,7 @@ fn main() {
 
 fn link_vcpkg_ffmpeg(audio_output: bool) {
     let (_, library_directory) = vcpkg_layout()
-        .unwrap_or_else(|| panic!("Vivi requires pkg-config or VCPKG_ROOT on Windows"));
+        .unwrap_or_else(|| panic!("Vyu requires pkg-config or VCPKG_ROOT on Windows"));
     let mut libraries = vec!["avcodec", "avformat", "avutil"];
     if audio_output {
         libraries.push("swresample");
@@ -62,7 +62,7 @@ fn link_vcpkg_ffmpeg(audio_output: bool) {
         let import_library = library_directory.join(format!("{library}.lib"));
         assert!(
             import_library.is_file(),
-            "Vivi requires {}; install ffmpeg with vcpkg",
+            "Vyu requires {}; install ffmpeg with vcpkg",
             import_library.display()
         );
     }

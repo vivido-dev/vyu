@@ -1070,7 +1070,7 @@ mod tests {
         static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "vivi-audio-pane-{tag}-{}-{sequence}.wav",
+            "vyu-audio-pane-{tag}-{}-{sequence}.wav",
             std::process::id()
         ));
         fs::write(&path, crate::audio_player::pcm_wav()).unwrap();
@@ -1420,7 +1420,7 @@ mod tests {
         for (muted, visible) in [(false, true), (false, false), (true, true)] {
             let options = if muted { vec!["--mute"] } else { vec![] };
             let config =
-                Config::try_parse_from(["vivi", "--preview"].into_iter().chain(options).chain([
+                Config::try_parse_from(["vyu", "--preview"].into_iter().chain(options).chain([
                     "audio.wav",
                     "48",
                     "20",
@@ -1505,7 +1505,7 @@ mod tests {
 
         let path = write_pcm_wav("preview-visibility");
         let config = Config::try_parse_from([
-            "vivi",
+            "vyu",
             "--preview",
             "--mute",
             "audio.wav",

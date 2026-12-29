@@ -1,4 +1,4 @@
-"""Qualify Vivi's response to a presenter decoder reset using two isolated macOS windows."""
+"""Qualify Vyu's response to a presenter decoder reset using two isolated macOS windows."""
 
 import argparse
 import json
@@ -257,7 +257,7 @@ def run(args, root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("vivido", "vivi", "media", "peer-media"):
+    for option in ("vivido", "vyu", "media", "peer-media"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument(
         "--action",
@@ -266,8 +266,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--sample", choices=("key", "delta"), default="delta")
     args = parser.parse_args()
-    for option in ("vivido", "vivi", "media", "peer_media"):
+    for option in ("vivido", "vyu", "media", "peer_media"):
         setattr(args, option, getattr(args, option).resolve(strict=True))
-    args.peer_vivi = args.vivi
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vivi-video-reset-") as work:
+    args.peer_vyu = args.vyu
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vyu-video-reset-") as work:
         print(json.dumps(run(args, Path(work))))

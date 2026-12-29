@@ -7,7 +7,7 @@ use crate::terminal_geometry::Pane;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "vivi",
+    name = "vyu",
     version,
     about = "Display images and play video or audio in Vivido",
     long_about = "A Vivid Protocol image viewer and local audio/video player. It connects to the private \
@@ -85,7 +85,7 @@ impl Config {
         if !self.is_dry_run() && self.control_endpoint.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "VIVID_ENDPOINT_CONTROL is not set; run Vivi inside Vivido or use --dry-run \
+                "VIVID_ENDPOINT_CONTROL is not set; run Vyu inside Vivido or use --dry-run \
                  (optionally with --trace-dir)",
             )
             .into());
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn accepts_only_protocol_1_5_discovery_flags() {
         let parsed = Config::try_parse_from([
-            "vivi",
+            "vyu",
             "--dry-run",
             "--control-endpoint",
             "unix:/control",
@@ -186,14 +186,14 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.control_endpoint.as_deref(), Some("unix:/control"));
         assert_eq!(parsed.realtime_endpoint.as_deref(), Some("unix:/realtime"));
-        assert!(Config::try_parse_from(["vivi", "--endpoint", "unix:/old", "image.png"]).is_err());
-        assert!(Config::try_parse_from(["vivi", "--token", "secret", "image.png"]).is_err());
+        assert!(Config::try_parse_from(["vyu", "--endpoint", "unix:/old", "image.png"]).is_err());
+        assert!(Config::try_parse_from(["vyu", "--token", "secret", "image.png"]).is_err());
     }
 
     #[test]
     fn preview_takes_the_pane_vfm_appends_after_the_file() {
         let parse = |args: &[&str]| {
-            Config::try_parse_from(["vivi", "--preview"].iter().chain(args))
+            Config::try_parse_from(["vyu", "--preview"].iter().chain(args))
                 .unwrap()
                 .preview_target()
         };
@@ -214,16 +214,16 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        assert!(Config::try_parse_from(["vivi", "--preview", "-i", "a.png", "1", "1"]).is_err());
+        assert!(Config::try_parse_from(["vyu", "--preview", "-i", "a.png", "1", "1"]).is_err());
         assert!(
-            Config::try_parse_from(["vivi", "--preview", "--sound", "a.mp4", "1", "1"]).is_err()
+            Config::try_parse_from(["vyu", "--preview", "--sound", "a.mp4", "1", "1"]).is_err()
         );
-        assert!(Config::try_parse_from(["vivi", "--mute", "a.mp4"]).is_err());
+        assert!(Config::try_parse_from(["vyu", "--mute", "a.mp4"]).is_err());
     }
 
     #[test]
     fn inline_short_option_preserves_the_legacy_mode() {
-        let parsed = Config::try_parse_from(["vivi", "--dry-run", "-i", "clip.mp4"]).unwrap();
+        let parsed = Config::try_parse_from(["vyu", "--dry-run", "-i", "clip.mp4"]).unwrap();
         assert!(parsed.inline);
     }
 }

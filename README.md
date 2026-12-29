@@ -1,6 +1,6 @@
-# Vivi
+# Vyu
 
-`vivi` is the Vivid Protocol 1.5 image viewer and media player for
+`vyu` is the Vivid Protocol 1.5 image viewer and media player for
 [Vivido](../vivido/). It is a clean 1.5 producer and does not negotiate or emit Vivid 1.1.
 
 Vivido exports private transport discovery and a root secret to its terminal child:
@@ -25,7 +25,7 @@ and, when safe, one bounded authenticated anchor-v3 marker.
   configurations fall back to a complete RGBA8 raster track. SVG and SVGZ inputs are rendered
   locally with resvg and use the same RGBA8 path; relative image assets are confined to the SVG's
   directory tree.
-- Video uses a timed primary-video track on the bulk lane. Vivi performs a complete inspection pass
+- Video uses a timed primary-video track on the bulk lane. Vyu performs a complete inspection pass
   before allocation to establish canonical codec metadata, maximum access-unit size, and finite
   rate/bitrate claims.
 - Presenter audio uses an independent timed audio track on the realtime lane. Audio pre-roll cannot
@@ -36,21 +36,21 @@ and, when safe, one bounded authenticated anchor-v3 marker.
   atomically. EOS is ordered on each track channel and buffered playback completes afterward.
 - Repeated visibility changes supersede in-progress recovery by hold serial, so a new hide/resume
   cannot be suppressed by an earlier replacement awaiting activation.
-- A local Vivi may fall back to CPAL when presenter audio is unsupported. Remote and vvmux sessions disable local fallback by default. `VIVID_AUDIO_FALLBACK=allow`
+- A local Vyu may fall back to CPAL when presenter audio is unsupported. Remote and vvmux sessions disable local fallback by default. `VIVID_AUDIO_FALLBACK=allow`
   explicitly selects local-device fallback; `deny` disables it even in a local session.
 
 Terminal placement uses marker v3 with complete context identity. Windows SSH sessions select the
-bounded ConPTY form with `VIVID_ANCHOR_TRANSPORT=conpty`. Vivi suppresses markers under an
+bounded ConPTY form with `VIVID_ANCHOR_TRANSPORT=conpty`. Vyu suppresses markers under an
 untrusted tmux/screen intermediary and uses a viewport-grid node instead.
 
 ## Build
 
-Vivi uses Rust edition 2024 and FFmpeg development libraries for `libavformat`, `libavcodec`,
+Vyu uses Rust edition 2024 and FFmpeg development libraries for `libavformat`, `libavcodec`,
 `libavutil`, and `libswresample`, plus Clang/libclang for bindings generated from the selected
 FFmpeg headers. Runtime library majors must match those headers.
 
 ```bash
-cd vivi
+cd vyu
 cargo build
 ```
 
@@ -62,7 +62,7 @@ brew install ffmpeg pkg-config
 ```
 
 On Windows, use the MSVC Rust toolchain and an FFmpeg vcpkg triplet. The build stages the required
-FFmpeg DLLs beside Cargo's `vivi.exe`, so a successful build runs without a developer-specific
+FFmpeg DLLs beside Cargo's `vyu.exe`, so a successful build runs without a developer-specific
 `PATH`.
 
 ## Usage
@@ -70,13 +70,13 @@ FFmpeg DLLs beside Cargo's `vivi.exe`, so a successful build runs without a deve
 Inside Vivido:
 
 ```bash
-vivi photo.png
-vivi drawing.svg
-vivi clip.mkv
-vivi song.mp3
-vivi -z 1.5 photo.webp clip.mp4
-vivi -i clip.mkv
-vivi --bulk-endpoint unix:/private/media.sock clip.mkv
+vyu photo.png
+vyu drawing.svg
+vyu clip.mkv
+vyu song.mp3
+vyu -z 1.5 photo.webp clip.mp4
+vyu -i clip.mkv
+vyu --bulk-endpoint unix:/private/media.sock clip.mkv
 ```
 
 Video and audio use the full terminal window by default. `-i`/`--inline` preserves the previous
@@ -88,12 +88,12 @@ paused holds the new position until Space is pressed again. Images remain inline
 it, until a key is pressed.
 
 For video hosted directly in an SDK GUI pane without a terminal, use
-`vivi --fullscreen FILE`. Fullscreen placement works without a TTY and does not
+`vyu --fullscreen FILE`. Fullscreen placement works without a TTY and does not
 request an inline terminal anchor. Terminal playback controls are available only
 when stdin and stdout are terminals.
 
 Audio and video playback can recover when a synchronized native presenter retires
-media while retaining the authenticated control session. Vivi keeps the surface
+media while retaining the authenticated control session. Vyu keeps the surface
 and pane, waits for the recovery hold to release, and replaces the affected group
 with its original configurations. Linked members retire before replacement
 channels open, and each keeps its own media epoch. Pause, seek, volume, mute and
@@ -112,10 +112,10 @@ test support explicitly; normal builds do not gain a native presenter or rendere
 [vfm](https://github.com/wensheng/vfm) runs it inside Vivido:
 
 ```bash
-vivi --preview photo.png 48 27 52 2      # FILE COLUMNS ROWS [COLUMN ROW]
-vivi --preview clip.mp4 48 27 52 2
-vivi --preview song.mp3 48 27 52 2
-vivi --mute --preview clip.mp4 48 27 52 2
+vyu --preview photo.png 48 27 52 2       # FILE COLUMNS ROWS [COLUMN ROW]
+vyu --preview clip.mp4 48 27 52 2
+vyu --preview song.mp3 48 27 52 2
+vyu --mute --preview clip.mp4 48 27 52 2
 ```
 
 The media is placed with a grid node at that 0-based cell rectangle of the window, centered across
@@ -135,7 +135,7 @@ Current Vivid 1.5 vvmux is supported, including a remote vvmux session entered t
 For remote use, run `vvssh`; see [Remote Linux audio](docs/ssh-linux-audio.md). A separate media
 transport may provide `VIVID_ENDPOINT_BULK`; realtime audio inherits the protocol fallback chain.
 
-Installing Vivi also installs the small Linux `vvreceive` companion. A current `vvssh` starts it
+Installing Vyu also installs the small Linux `vvreceive` companion. A current `vvssh` starts it
 quietly before the login shell so a confirmed local file drop can be copied into that shell's
 current directory. Older remote installations keep the existing filename-paste behavior; pass
 `vvssh --no-receive-drops` to suppress helper startup explicitly.
@@ -143,8 +143,8 @@ current directory. Older remote installations keep the existing filename-paste b
 Generate protocol fixtures without a presenter:
 
 ```bash
-vivi --dry-run --verbose photo.png
-vivi --trace-dir /tmp/vivi-trace --verbose clip.mkv
+vyu --dry-run --verbose photo.png
+vyu --trace-dir /tmp/vyu-trace --verbose clip.mkv
 ```
 
 Traces contain bounded metadata about Vivid 1.5 control and media activity, with payload bytes
@@ -155,6 +155,6 @@ audio device.
 and local video audio. Audio-only input still uses a presenter audio track; it does not fall back
 to a local audio device in this mode.
 
-See [Migrating Vivi from Vivid 1.1 to 1.5](docs/vivid-1.1-to-1.5-migration.md) for the breaking
+See [Migrating Vyu from Vivid 1.1 to 1.5](docs/vivid-1.1-to-1.5-migration.md) for the breaking
 discovery and object-model changes. The normative contract is
 [Vivid Protocol 1.5](../vivid_protocol/vivid-protocol-1.5-spec.md).

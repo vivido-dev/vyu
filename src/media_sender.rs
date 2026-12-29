@@ -32,7 +32,7 @@ impl MediaSender {
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, results) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
-            .name("vivi-media".into())
+            .name("vyu-media".into())
             .spawn(move || {
                 while let Ok(job) = input.recv() {
                     let result = match job.payload {

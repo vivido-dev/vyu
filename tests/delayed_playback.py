@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one private Vivido/Vivi route across reproducible RTT and throughput limits."""
+"""Qualify one private Vivido/Vyu route across reproducible RTT and throughput limits."""
 import argparse
 import json
 import os
@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fixtures.delayed_vivi import DEMUX_FAULTS, SEEK_PHASES
+from fixtures.delayed_vyu import DEMUX_FAULTS, SEEK_PHASES
 from fixtures.sway_windows import visible_rectangles
 
 
@@ -41,7 +41,7 @@ def playback_status_label(row):
 
 def measure(args, rtt):
     scripts = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory(prefix="vivi-rtt-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="vyu-rtt-", dir="/tmp") as temp:
         root = Path(temp)
         env = dict(os.environ, XDG_RUNTIME_DIR=temp, AGENT_MESH_WATCH="off")
         env.pop("VIVIDO_SOCKET", None)
@@ -52,7 +52,7 @@ def measure(args, rtt):
         eof_peer = args.delay_eof_audio and args.seek_peer
         observe_retirement = bool(args.disconnect_seek or args.demux_fault or eof_peer)
         child = [
-            sys.executable, scripts / "fixtures/delayed_vivi.py", "--vivi", args.vivi,
+            sys.executable, scripts / "fixtures/delayed_vyu.py", "--vyu", args.vyu,
             "--media", args.media, "--rtt-ms", str(rtt), "--report", route,
             *(["--trace-control"] if args.trace_control else []),
             *(["--delay-eof-audio"] if args.delay_eof_audio else []),
@@ -66,7 +66,7 @@ def measure(args, rtt):
         if args.resource_check:
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                             scripts / "fixtures/macos_playback_resources.c", "-o", root / "sample"], check=True)
-        peer_command = [args.vivi, "--fullscreen", args.peer_media or args.media]
+        peer_command = [args.vyu, "--fullscreen", args.peer_media or args.media]
         if args.wayland_windows:
             # Tiling the second window changes the first window's geometry. Start
             # the two players once both native views have received a rectangle.
@@ -85,7 +85,7 @@ def measure(args, rtt):
             native_size = ["-o", "window.dimensions.columns=120", "-o", "window.dimensions.lines=40"]
             backend = ["--socket", str(native_socket), *native_size]
         else:
-            backend = ["--headless", "--foreground", "--session", f"vivi-rtt-{rtt}",
+            backend = ["--headless", "--foreground", "--session", f"vyu-rtt-{rtt}",
                        "--headless-size", "120x40"]
         with startup.open("w") as out:
             host = subprocess.Popen(
@@ -255,7 +255,7 @@ def measure(args, rtt):
                     peer_host.kill()
                     peer_host.wait()
             if phase:
-                # Let a failed driver retire Vivi even if it stopped before sending Resume.
+                # Let a failed driver retire Vyu even if it stopped before sending Resume.
                 (root / "release").touch()
             if socket and host.poll() is None:
                 if window and not route.exists():
@@ -303,7 +303,7 @@ def measure(args, rtt):
                     elif args.demux_fault == "audio-seek" and transport.get("audio_failures") != {"worker_NotSeekable": 1}:
                         result.update(passed=False, error="expected one NotSeekable error from the replacement audio worker")
                     elif args.demux_fault == "video-seek" and (
-                        transport.get("producer_error") != "vivi: could not seek media on a non-seekable input"
+                        transport.get("producer_error") != "vyu: could not seek media on a non-seekable input"
                         or transport.get("audio_failures")
                     ):
                         result.update(passed=False, error="expected the active video seek to fail with NotSeekable")
@@ -312,7 +312,7 @@ def measure(args, rtt):
                     ):
                         result.update(passed=False, error="expected one native audio worker failure")
                     elif args.demux_fault == "video-read" and transport.get("producer_error") not in (
-                        "vivi: access-unit NAL exceeds packet", "vivi: truncated access-unit NAL length",
+                        "vyu: access-unit NAL exceeds packet", "vyu: truncated access-unit NAL length",
                     ):
                         result.update(passed=False, error="expected the truncated video access unit to be rejected")
                 if result.get("passed") and args.resource_check:
@@ -333,7 +333,7 @@ def measure(args, rtt):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    for name in ("vivi", "vivido", "media", "output"):
+    for name in ("vyu", "vivido", "media", "output"):
         cli.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     cli.add_argument("--rtt-ms", nargs="+", type=int, choices=(0, 50, 150, 400), default=[0, 50, 150, 400])
     cli.add_argument("--transition-timeout", type=int, choices=range(1, 61), default=8, metavar="SECONDS")
@@ -355,7 +355,7 @@ if __name__ == "__main__":
     cli.add_argument("--peer-media", type=lambda value: Path(value).resolve(),
                      help="longer clip for the unaffected owner in repeated seek trials")
     cli.add_argument("--seek-peer", action="store_true",
-                     help="require a second Vivi in the same presenter to keep playing during the hold")
+                     help="require a second Vyu in the same presenter to keep playing during the hold")
     cli.add_argument("--wayland-windows", action="store_true",
                      help="present in native windows on the current Linux Wayland display")
     cli.add_argument("--trace-control", action="store_true")

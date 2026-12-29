@@ -15,12 +15,12 @@ from playback_smoke import binding, has_presented_picture
 MISSING = "FFmpeg has no decoder for the audio stream"
 
 
-def run_producer(root, vivi, media, policy=None):
+def run_producer(root, vyu, media, policy=None):
     wait(lambda: (root / "start").exists(), "peer startup", timeout=30)
     env = os.environ.copy()
     if policy == "deny":
         env["VIVID_AUDIO_FALLBACK"] = "deny"
-    proc = subprocess.Popen([vivi, "--fullscreen", "--verbose", media], env=env, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([vyu, "--fullscreen", "--verbose", media], env=env, stderr=subprocess.PIPE)
     (root / "pid").write_text(str(proc.pid))
     diagnostics = {"missing_decoder": 0, "other_audio_failure": 0}
     for line in proc.stderr:
@@ -190,7 +190,7 @@ def decoder_windows(args, root, source, *, deny_local_audio=False):
                 "-B",
                 Path(__file__).resolve(),
                 root,
-                args.vivi,
+                args.vyu,
                 source,
                 *(["deny"] if deny_local_audio else []),
             ],
@@ -223,7 +223,7 @@ def decoder_windows(args, root, source, *, deny_local_audio=False):
             "create-window",
             "--no-activate",
             "-e",
-            args.peer_vivi,
+            args.peer_vyu,
             "--fullscreen",
             args.peer_media,
         ).strip()

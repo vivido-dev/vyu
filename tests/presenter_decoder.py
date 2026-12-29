@@ -166,13 +166,13 @@ def trial(args, root, sampler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for opt in ("vivido", "vivi", "media", "peer-media"):
+    for opt in ("vivido", "vyu", "media", "peer-media"):
         parser.add_argument("--" + opt, type=Path, required=True)
     parser.add_argument(
         "--expect", required=True, choices=("linked", "local", "audio-refusal", "video-refusal")
     )
     parser.add_argument(
-        "--deny-local-audio", action="store_true", help="apply Vivi's fallback policy to the subject"
+        "--deny-local-audio", action="store_true", help="apply Vyu's fallback policy to the subject"
     )
     parser.add_argument(
         "--midstream", choices=("loss", "control"), help="seek beyond a six-second AAC sample"
@@ -189,10 +189,10 @@ def main():
         parser.error("audio-refusal requires --deny-local-audio")
     if args.expect == "local" and args.deny_local_audio:
         parser.error("local output requires an enabled fallback")
-    for field in ("vivido", "vivi", "media", "peer_media"):
+    for field in ("vivido", "vyu", "media", "peer_media"):
         setattr(args, field, getattr(args, field).resolve(strict=True))
-    args.peer_vivi = args.vivi
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vivi-admission-") as work:
+    args.peer_vyu = args.vyu
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vyu-admission-") as work:
         root = Path(work)
         sampler = compile_output_sampler(root)
         print(json.dumps(trial(args, root, sampler)))

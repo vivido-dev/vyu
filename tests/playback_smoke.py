@@ -3,7 +3,7 @@
 
 Start the desired route and AV1/Opus fixture first. This sends playback keys only to the supplied
 automation instance/window. It records bounded metadata, never screenshots, media or credentials.
-Example: python3 tests/playback_smoke.py --instance vivi-test --window 1 --cycles 50
+Example: python3 tests/playback_smoke.py --instance vyu-test --window 1 --cycles 50
 """
 import argparse
 import json

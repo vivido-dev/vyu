@@ -1,6 +1,6 @@
 //! Header-derived libavformat bindings for Vivid's encoded-packet fast path.
 //!
-//! Unlike Kitim, Vivi does not decode video into RGBA frames. It demultiplexes the selected video
+//! Unlike Kitim, Vyu does not decode video into RGBA frames. It demultiplexes the selected video
 //! track and forwards encoded access units, timestamps, codec configuration, and keyframe flags.
 
 use std::collections::VecDeque;
@@ -60,7 +60,7 @@ impl NativeInput {
         if !compatible {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "FFmpeg runtime majors differ from the build headers; rebuild vivi for this installation",
+                "FFmpeg runtime majors differ from the build headers; rebuild vyu for this installation",
             ));
         }
         // SAFETY: allocation returns an owned context or null; generated bindings match headers.
@@ -2167,7 +2167,7 @@ mod tests {
         static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "vivi-no-video-{}-{sequence}.wav",
+            "vyu-no-video-{}-{sequence}.wav",
             std::process::id()
         ));
         fs::write(&path, pcm_wav()).unwrap();

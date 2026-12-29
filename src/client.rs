@@ -63,7 +63,7 @@ impl VividClient {
     pub fn verbose(&self, message: fmt::Arguments<'_>) {
         if self.verbose {
             eprintln!(
-                "vivi: {}",
+                "vyu: {}",
                 crate::playback_ui::safe_text(&message.to_string())
             );
         }
@@ -73,7 +73,7 @@ impl VividClient {
         let cancel = self.session.cancel_handle();
         let (done, finished) = std::sync::mpsc::channel();
         let watchdog = thread::Builder::new()
-            .name("vivi-shutdown".into())
+            .name("vyu-shutdown".into())
             .spawn(move || {
                 if finished.recv_timeout(Duration::from_secs(2)).is_err() {
                     cancel();
@@ -110,7 +110,7 @@ impl VividClient {
             let query = query.clone();
             let track = track.clone();
             thread::Builder::new()
-                .name("vivi-clock".into())
+                .name("vyu-clock".into())
                 .spawn(move || query(&track).map(|status| binding.started(&status)))
         })
     }
@@ -328,7 +328,7 @@ pub fn producer_config(config: &Config) -> ProducerConfig {
         endpoint_realtime: config.realtime_endpoint.clone(),
         endpoint_bulk: config.bulk_endpoint.clone(),
         authentication: ProducerAuthentication::RootFromEnvironment,
-        producer_name: "vivi".into(),
+        producer_name: "vyu".into(),
         producer_version: env!("CARGO_PKG_VERSION").into(),
         target_profile: TERMINAL_SURFACE.into(),
         required_profiles: vec![

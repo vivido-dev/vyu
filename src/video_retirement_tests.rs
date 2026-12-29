@@ -51,7 +51,7 @@ impl Playing {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures")
                 .join(filename);
-            let mut args = vec!["vivi", "--preview", path.to_str().unwrap(), "40", "12"];
+            let mut args = vec!["vyu", "--preview", path.to_str().unwrap(), "40", "12"];
             if mute {
                 args.push("--mute");
             }

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from delayed_playback import playback_status_label
-from fixtures.delayed_vivi import (
+from fixtures.delayed_vyu import (
     ControlRecords,
     EofAudioDelay,
     InjectedDisconnect,
@@ -120,7 +120,7 @@ class DemuxFaultTest(unittest.TestCase):
             source = directory / "original.webm"
             source.write_bytes(b"original")
             with (
-                patch("fixtures.delayed_vivi.subprocess.run", side_effect=write_packets),
+                patch("fixtures.delayed_vyu.subprocess.run", side_effect=write_packets),
                 nonseekable_audio(source, directory) as (alias, switch, (fd,)),
                 alias.open("rb") as existing,
             ):
@@ -167,7 +167,7 @@ class DemuxFaultTest(unittest.TestCase):
             probe = {"streams": [{"codec_name": "h264"}],
                      "packets": [{"pos": "20", "size": "12", "flags": "K__", "pts_time": "14.0"}]}
             reply = subprocess.CompletedProcess([], 0, stdout=json.dumps(probe))
-            with patch("fixtures.delayed_vivi.subprocess.run", return_value=reply):
+            with patch("fixtures.delayed_vyu.subprocess.run", return_value=reply):
                 copy, truncate = prepare_demux_fault("video-read", source, directory)
             self.assertEqual(copy.read_bytes(), content)
             self.assertEqual(truncate()["remaining_bytes"], 26)

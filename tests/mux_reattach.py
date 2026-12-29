@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise two private native Vivi/vvmux foregrounds, then retire and replace one media presenter."""
+"""Exercise two private native Vyu/vvmux foregrounds, then retire and replace one media presenter."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -37,7 +37,7 @@ class Foreground:
                         XDG_DATA_HOME=str(path), AGENT_MESH_WATCH="off", SHELL="/bin/sh")
         self.target = f"{directory.name}-{role}"
         if opts.drop_ssh:
-            self.env["VIVI_TEST_SSH_ROUTE"] = str(path)
+            self.env["VYU_TEST_SSH_ROUTE"] = str(path)
         self.socket = path / "host"
         self.config = path / "mux.toml"
         q = lambda arg: shlex.quote(str(arg))
@@ -48,7 +48,7 @@ class Foreground:
             return output
         player = script("player", f'''if [ "$1" = "-c" ]; then exec /bin/sh "$@"; fi
 echo "$$" > {q(path / "producer-pid")}
-exec {q(opts.vivi)} --fullscreen {q(opts.media)}''')
+exec {q(opts.vyu)} --fullscreen {q(opts.media)}''')
         self.config.write_text("[general]\nshell = " + json.dumps(str(player)) + "\n")
         client = f"{q(opts.vvmux)} --config {q(self.config)}"
         if opts.loopback_ssh:
@@ -349,7 +349,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("vivido", "vvmux", "vivi", "media", "output"):
+    for name in ("vivido", "vvmux", "vyu", "media", "output"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--drop-ssh", action="store_true",
