@@ -3030,29 +3030,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vivi"
-version = "0.3.7"
-dependencies = [
- "clap",
- "cpal",
- "crossterm",
- "ffmpeg-sys-next",
- "flate2",
- "getrandom 0.4.3",
- "image",
- "libc",
- "resvg",
- "ringbuf",
- "sha2",
- "tempfile",
- "unicode-segmentation",
- "unicode-width",
- "vivid_protocol",
- "vivid_sdk",
- "vvreceive",
-]
-
-[[package]]
 name = "vivid_audio"
 version = "0.1.0"
 dependencies = [
@@ -3138,6 +3115,29 @@ dependencies = [
  "sha2",
  "vivid_protocol",
  "vivid_sdk",
+]
+
+[[package]]
+name = "vyu"
+version = "0.3.7"
+dependencies = [
+ "clap",
+ "cpal",
+ "crossterm",
+ "ffmpeg-sys-next",
+ "flate2",
+ "getrandom 0.4.3",
+ "image",
+ "libc",
+ "resvg",
+ "ringbuf",
+ "sha2",
+ "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
+ "vivid_protocol",
+ "vivid_sdk",
+ "vvreceive",
 ]
 
 [[package]]
