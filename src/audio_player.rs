@@ -23,7 +23,7 @@ mod platform {
 
     struct SharedState {
         enabled: AtomicBool,
-        stop: AtomicBool,
+        stop: Arc<AtomicBool>,
         decode_done: AtomicBool,
         queued_samples: AtomicU64,
         played_samples: AtomicU64,
@@ -35,7 +35,7 @@ mod platform {
         fn new() -> Self {
             Self {
                 enabled: AtomicBool::new(false),
-                stop: AtomicBool::new(false),
+                stop: Arc::new(AtomicBool::new(false)),
                 decode_done: AtomicBool::new(false),
                 queued_samples: AtomicU64::new(0),
                 played_samples: AtomicU64::new(0),
@@ -71,6 +71,8 @@ mod platform {
         shared: Arc<SharedState>,
         worker: Option<JoinHandle<()>>,
         prebuffer_samples: u64,
+        samples_per_second: u64,
+        origin_pts_us: i64,
     }
 
     impl AudioPlayback {
@@ -103,6 +105,8 @@ mod platform {
                 shared,
                 worker: Some(worker),
                 prebuffer_samples,
+                samples_per_second: u64::from(ready.sample_rate) * u64::from(ready.channels),
+                origin_pts_us: video_origin_us.unwrap_or(0),
             })
             .and_then(|playback| {
                 playback.wait_for_prebuffer()?;
@@ -132,6 +136,14 @@ mod platform {
             Ok(())
         }
 
+        pub fn position_pts_us(&self) -> i64 {
+            let samples = self.shared.played_samples.load(Ordering::SeqCst);
+            self.origin_pts_us.saturating_add(
+                i64::try_from(samples.saturating_mul(1_000_000) / self.samples_per_second.max(1))
+                    .unwrap_or(i64::MAX),
+            )
+        }
+
         pub fn pause(&self) {
             self.shared.enabled.store(false, Ordering::SeqCst);
         }
@@ -141,8 +153,15 @@ mod platform {
         }
 
         pub fn set_volume_percent(&self, percent: u32) {
-            let gain = (percent.min(200) as f32 / 100.0).to_bits();
-            self.shared.gain_bits.store(gain, Ordering::SeqCst);
+            self.set_gain(
+                vivid_sdk::AudioGain::from_percent(percent).unwrap_or(vivid_sdk::AudioGain::MAX),
+            );
+        }
+
+        pub fn set_gain(&self, gain: vivid_sdk::AudioGain) {
+            self.shared
+                .gain_bits
+                .store(gain.as_f32().to_bits(), Ordering::SeqCst);
         }
 
         pub fn wait(&mut self) -> io::Result<()> {
@@ -211,6 +230,12 @@ mod platform {
         let sample_rate = output_config.sample_rate;
         let channels = output_config.channels;
         let mut decoder = AudioDecoder::open(path, sample_rate, channels)?;
+        decoder.set_cancel(shared.stop.clone());
+        if let Some(origin) = video_origin_us
+            && origin > decoder.first_pts_us().unwrap_or(0)
+        {
+            decoder.seek_to_us(origin)?;
+        }
 
         let capacity = sample_rate as usize * channels as usize * RING_BUFFER_SECONDS;
         let ring = HeapRb::<f32>::new(capacity.max(1));
@@ -423,6 +448,9 @@ mod platform_stub {
             Ok(())
         }
 
+        pub fn position_pts_us(&self) -> i64 {
+            0
+        }
         pub fn pause(&self) {}
 
         pub fn resume(&self) -> io::Result<()> {
@@ -438,6 +466,8 @@ mod platform_stub {
         }
 
         pub fn set_volume_percent(&self, _percent: u32) {}
+
+        pub fn set_gain(&self, _gain: vivid_sdk::AudioGain) {}
     }
 
     pub fn prepare_video(_path: &Path, _video_origin_us: Option<i64>) -> io::Result<AudioPlayback> {
@@ -449,9 +479,22 @@ mod platform_stub {
 pub use platform_stub::{AudioPlayback, prepare_video};
 
 pub fn play(config: &crate::cli::Config, path: &Path) -> io::Result<()> {
+    play_in(config, path, None)
+}
+
+/// Plays locally while honoring the file manager's pane visibility and lifetime.
+///
+/// # Errors
+///
+/// Returns audio decoding or output-device failures.
+pub fn play_in(
+    config: &crate::cli::Config,
+    path: &Path,
+    input: Option<&crate::playback_ui::PaneInput>,
+) -> io::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = (config, path);
+        let _ = (config, path, input);
         return Err(unsupported_platform_error());
     }
 
@@ -464,12 +507,29 @@ pub fn play(config: &crate::cli::Config, path: &Path) -> io::Result<()> {
         use crate::playback_ui::{Command, PlaybackTimeline, PlaybackUi};
 
         let info = AudioDemuxer::inspect(path)?;
-        let ui = PlaybackUi::enter(config, path, info.duration_us, true, true)?;
+        if let Some(input) = input
+            && config.mute
+        {
+            while !input.closed() && !config.is_dry_run() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(());
+        }
+        let ui = match input {
+            Some(input) => Some(PlaybackUi::pane(input, info.duration_us)),
+            None => PlaybackUi::enter(config, path, info.duration_us, true, true, None)?,
+        };
         let mut playback = AudioPlayback::open(path, None)?;
-        playback.start()?;
+        if input.is_none_or(crate::playback_ui::PaneInput::visible) {
+            playback.start()?;
+        }
         let mut timeline = PlaybackTimeline::new(0);
         timeline.started();
+        if input.is_some_and(|input| !input.visible()) {
+            timeline.pause();
+        }
         let mut volume_percent = 100_u32;
+        let mut muted = false;
         while !playback.is_finished() {
             if let Some(ui) = ui.as_ref() {
                 ui.set_position_us(
@@ -495,12 +555,27 @@ pub fn play(config: &crate::cli::Config, path: &Path) -> io::Result<()> {
                         }
                         Command::VolumeBy(delta) => {
                             volume_percent = (volume_percent as i32 + delta).clamp(0, 200) as u32;
-                            playback.set_volume_percent(volume_percent);
+                            playback.set_volume_percent(if muted { 0 } else { volume_percent });
                             ui.set_volume_percent(Some(volume_percent));
                             ui.set_message(format!("Volume {volume_percent}%"));
                         }
+                        Command::ToggleMute => {
+                            muted = !muted;
+                            playback.set_volume_percent(if muted { 0 } else { volume_percent });
+                            ui.set_muted(muted);
+                            ui.set_message(if muted { "Muted" } else { "Unmuted" });
+                        }
                         Command::SeekBy(_) | Command::SeekTo(_) => {
                             ui.set_message("Seek requires presenter audio");
+                        }
+                        Command::SetVisible(visible) => {
+                            if visible {
+                                playback.resume()?;
+                                timeline.resume();
+                            } else {
+                                playback.pause();
+                                timeline.pause();
+                            }
                         }
                         Command::Resize(_) => {}
                     }
@@ -601,27 +676,38 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn ffmpeg_decodes_generated_pcm_wav_without_an_output_device() {
-        use std::fs;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         use crate::ffmpeg::AudioDecoder;
+        use std::fs;
 
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-        let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "vivi-audio-decoder-{}-{sequence}.wav",
-            std::process::id()
-        ));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mono.wav");
         fs::write(&path, pcm_wav()).unwrap();
-        let result = (|| {
-            let mut decoder = AudioDecoder::open(&path, 48_000, 2)?;
-            let mut samples = 0_usize;
-            while let Some(frame) = decoder.next_frame()? {
-                samples += frame.samples.len();
+        let mut decoder = AudioDecoder::open(&path, 48_000, 2).unwrap();
+        let read_stereo = |decoder: &mut AudioDecoder| {
+            let mut frames = 0;
+            let mut peak = 0.0_f32;
+            while let Some(frame) = decoder.next_frame().unwrap() {
+                let (stereo, remainder) = frame.samples.as_chunks::<2>();
+                assert!(remainder.is_empty());
+                for [left, right] in stereo {
+                    assert!(left.is_finite());
+                    assert_eq!(left, right, "mono input must reach both output channels");
+                    peak = peak.max(left.abs());
+                    frames += 1;
+                }
             }
-            io::Result::Ok(samples)
-        })();
-        let _ = fs::remove_file(&path);
-        assert!(result.unwrap() > 0);
+            assert!(peak > 0.001, "resampled output was silent");
+            frames
+        };
+        // The 10 ms mono fixture yields 480 stereo frames after draining at 48 kHz.
+        assert_eq!(read_stereo(&mut decoder), 480);
+        decoder.seek_to_us(5_000).unwrap();
+        let after_seek = read_stereo(&mut decoder);
+        assert!((1..480).contains(&after_seek));
+        assert!(
+            decoder.first_pts_us().is_some_and(|pts| pts >= 5_000),
+            "seek frame PTS: {:?}",
+            decoder.first_pts_us()
+        );
     }
 }

@@ -1,11 +1,12 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{ImageHrefResolver, ImageKind, Options, Tree},
+    usvg::{FontdbResolver, ImageHrefResolver, ImageKind, Options, Resolvers, Tree},
 };
 use sha2::{Digest, Sha256};
 use vivid_protocol::messages::LaneClass;
@@ -13,12 +14,16 @@ use vivid_protocol::track::{KindConfiguration, TrackConfiguration, TrackMode};
 use vivid_sdk::{
     CoordinateModel, ImageConfiguration, MILESTONE_OUTPUT_READY, MILESTONE_PRESENTED,
     RasterConfiguration, RequestMetadata, SlotBinding, SurfaceDefinition, SurfaceDescriptor,
-    SurfaceRole, TrackWaitCondition,
+    SurfaceRole, Track, TrackChannel, TrackWaitCondition,
 };
 
 use crate::cli::Config;
 use crate::client::VividClient;
-use crate::terminal_geometry::{TerminalGeometry, cells_for_pixels, place_surface, reserve_rows};
+use crate::playback_ui::{Command, PaneInput, TerminalSession};
+use crate::terminal_geometry::{
+    Pane, TerminalGeometry, cells_for_pixels, place_full_window_surface, place_surface,
+    reserve_rows, set_node_visible, update_full_window_surface,
+};
 
 const FIT_MARGIN_COLS: u16 = 4;
 const FIT_MARGIN_ROWS: u16 = 2;
@@ -28,8 +33,80 @@ const SLOT_POSTER: u64 = 4;
 const IMAGE_PNG: u64 = 1;
 const IMAGE_JPEG: u64 = 2;
 const MAX_NESTED_SVG_DEPTH: u8 = 8;
+const MAX_ENCODED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ASSET_PIXELS: u64 = 16 * 1024 * 1024;
+/// How often a pane or full-window image checks for commands and presenter events.
+///
+/// Short enough that hiding, closing, and resizing feel immediate; long enough to stay idle.
+const STILL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-static SVG_FONT_DATABASE: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+/// Where a still image goes.
+#[derive(Clone, Copy)]
+pub enum Placement<'a> {
+    /// At the cursor, scrolling with the text, at natural size or shrunk to fit.
+    Inline,
+    /// Centered on the alternate screen, scaled to fill it, until a key is pressed.
+    FullWindow,
+    /// At the top of a file manager's pane, until its stdin closes.
+    Pane(&'a PaneInput, Pane),
+}
+
+fn bounded_read(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image input exceeds byte budget",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn expand_svg(encoded: &[u8]) -> io::Result<Vec<u8>> {
+    if encoded.starts_with(&[0x1f, 0x8b]) {
+        bounded_read(flate2::read::GzDecoder::new(encoded), MAX_SVG_BYTES)
+    } else {
+        bounded_read(encoded, MAX_SVG_BYTES)
+    }
+}
+
+#[derive(Default)]
+struct AssetBudget {
+    bytes: AtomicU64,
+    pixels: AtomicU64,
+}
+impl AssetBudget {
+    fn charge(counter: &AtomicU64, value: u64, limit: u64) -> Option<()> {
+        counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(value).filter(|next| *next <= limit)
+            })
+            .ok()
+            .map(|_| ())
+    }
+    fn encoded(&self, data: &[u8]) -> Option<()> {
+        Self::charge(&self.bytes, data.len() as u64, MAX_ENCODED_BYTES)?;
+        if image::guess_format(data).is_ok() {
+            let (width, height) = image::ImageReader::new(io::Cursor::new(data))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            raster_limits(width, height).ok()?;
+            Self::charge(
+                &self.pixels,
+                u64::from(width).checked_mul(u64::from(height))?,
+                MAX_ASSET_PIXELS,
+            )?;
+        }
+        Some(())
+    }
+}
+
+/// Shared by every document; system fonts load when SVG text first needs one.
+static SVG_FONTS: LazyLock<FontdbResolver> = LazyLock::new(FontdbResolver::system);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplaySize {
@@ -49,7 +126,34 @@ pub fn view(
     client: &mut VividClient,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let encoded = std::fs::read(path)?;
+    let full_window = config.fullscreen && crate::playback_ui::PlaybackUi::enabled(config);
+    view_in(
+        config,
+        client,
+        path,
+        if full_window {
+            Placement::FullWindow
+        } else {
+            Placement::Inline
+        },
+    )
+}
+
+/// Shows one still image with `placement`.
+///
+/// Inline images return once presented and stay in the terminal. Full-window and pane images
+/// stay until a key or the end of the pane's input, then remove themselves.
+///
+/// # Errors
+///
+/// Returns decoding, presenter, and terminal failures.
+pub fn view_in(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    placement: Placement<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let encoded = bounded_read(std::fs::File::open(path)?, MAX_ENCODED_BYTES)?;
     let format = image::guess_format(&encoded).ok();
     let svg = if format.is_none() {
         Some(render_svg(path, &encoded)?)
@@ -58,16 +162,16 @@ pub fn view(
     };
     let (width, height) = match &svg {
         Some(svg) => (svg.width, svg.height),
-        None => image::ImageReader::open(path)?
+        None => image::ImageReader::new(io::Cursor::new(&encoded))
             .with_guessed_format()?
             .into_dimensions()?,
     };
-    let display = display_size(
-        width,
-        height,
-        config.zoom,
-        TerminalGeometry::settled_presenter(client),
-    );
+    // The alternate screen comes first: the presenter geometry is the one it shows.
+    let terminal = matches!(placement, Placement::FullWindow)
+        .then(TerminalSession::enter)
+        .transpose()?;
+    let geometry = TerminalGeometry::settled_presenter(client);
+    let display = placed_size(placement, width, height, config.zoom, geometry);
     let surface_id = client.allocate_id()?;
     let node_id = client.allocate_id()?;
     let context_id = client.info().root_context_id;
@@ -75,9 +179,27 @@ pub fn view(
         image_surface(context_id, surface_id, path, width, height),
         &RequestMetadata::default(),
     )?;
-    place_surface(client, &surface, node_id, display.columns, display.rows)?;
-    if !config.is_dry_run() {
-        reserve_rows(display.rows)?;
+    let mut node = match placement {
+        Placement::Inline => {
+            place_surface(client, &surface, node_id, display.columns, display.rows)?
+        }
+        Placement::FullWindow | Placement::Pane(..) => {
+            let (column, row) = placed_origin(placement, display, geometry);
+            place_full_window_surface(
+                client,
+                &surface,
+                node_id,
+                column,
+                row,
+                display.columns,
+                display.rows,
+            )?
+        }
+    };
+    if let Placement::Pane(input, _) = placement
+        && !input.visible()
+    {
+        set_node_visible(client, &mut node, false)?;
     }
 
     let encoded_kind = match format {
@@ -85,22 +207,22 @@ pub fn view(
         Some(image::ImageFormat::Jpeg) => Some(IMAGE_JPEG),
         _ => None,
     };
-    let track = if let Some(encoding) = encoded_kind {
+    let (track, channel) = if let Some(encoding) = encoded_kind {
         let configuration =
             encoded_image_track(client, &surface, encoding, width, height, &encoded)?;
-        let probe = probe_configuration(&configuration);
-        if client.probe_track(&probe)?.supported {
-            let track = client.create_track(configuration, &RequestMetadata::default())?;
-            if track.connection_required()? {
-                client.open_track_channel(&track)?.send_image(&encoded)?;
-            } else {
+        if client
+            .probe_track(&probe_configuration(&configuration))?
+            .supported
+        {
+            let (track, channel) = create_encoded_image_track(client, configuration, &encoded)?;
+            if channel.is_none() {
                 client.verbose(format_args!(
                     "image {}: presenter cache hit; skipped {} encoded bytes",
                     path.display(),
                     encoded.len()
                 ));
             }
-            track
+            (track, channel)
         } else {
             let rgba = decode_raster(&encoded, format, width, height)?;
             create_raster_track(client, &surface, width, height, &rgba)?
@@ -113,14 +235,164 @@ pub fn view(
         create_raster_track(client, &surface, width, height, &rgba)?
     };
 
-    client.wait_track(
+    activate_and_finish_still_track(
+        client,
+        &surface,
         &track,
+        channel.as_ref(),
+        !config.no_wait,
+        || {
+            if !config.is_dry_run() && matches!(placement, Placement::Inline) {
+                reserve_rows(display.rows)?;
+            }
+            Ok(())
+        },
+    )?;
+    client.verbose(format_args!(
+        "image surface {surface_id}: {} is {width}x{height}, presented at {}x{} cells",
+        path.display(),
+        display.columns,
+        display.rows
+    ));
+    if matches!(placement, Placement::Inline) || config.is_dry_run() {
+        return Ok(());
+    }
+    let shown = hold_still(client, placement, &mut node, (width, height), config.zoom);
+    // Grid nodes vanish with the session anyway; deleting them is the polite, prompt way.
+    let _ = client.delete_node(context_id, node_id, &RequestMetadata::default());
+    let _ = client.destroy_track(&track, &RequestMetadata::default());
+    let _ = client.destroy_surface(&surface, &RequestMetadata::default());
+    drop(channel);
+    drop(terminal);
+    shown.map_err(Into::into)
+}
+
+/// The size of an image shown with `placement`.
+fn placed_size(
+    placement: Placement<'_>,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    geometry: TerminalGeometry,
+) -> DisplaySize {
+    match placement {
+        Placement::Inline => display_size(width, height, zoom, geometry, false),
+        Placement::FullWindow => {
+            let screen = Pane {
+                column: 0,
+                row: 0,
+                columns: u32::from(geometry.cols),
+                rows: u32::from(geometry.rows),
+            };
+            let fit = screen.fit_geometry(geometry, FIT_MARGIN_COLS, FIT_MARGIN_ROWS);
+            display_size(width, height, zoom, fit, true)
+        }
+        Placement::Pane(_, pane) => {
+            let fit = pane.fit_geometry(geometry, FIT_MARGIN_COLS, FIT_MARGIN_ROWS);
+            display_size(width, height, zoom, fit, false)
+        }
+    }
+}
+
+/// The grid cell where a full-window or pane image starts.
+fn placed_origin(
+    placement: Placement<'_>,
+    display: DisplaySize,
+    geometry: TerminalGeometry,
+) -> (u32, u32) {
+    match placement {
+        Placement::Pane(_, pane) => pane.origin(display.columns),
+        Placement::Inline | Placement::FullWindow => {
+            crate::video_player::centered_origin(geometry, display.columns, display.rows)
+        }
+    }
+}
+
+/// Keeps a full-window or pane image up until it is dismissed, following resizes.
+///
+/// A full-window image ends at any key; a pane image when its stdin closes, hiding and showing
+/// on the way as the pane is covered and uncovered.
+fn hold_still(
+    client: &mut VividClient,
+    placement: Placement<'_>,
+    node: &mut vivid_sdk::SceneNode,
+    (width, height): (u32, u32),
+    zoom: f32,
+) -> io::Result<()> {
+    loop {
+        match placement {
+            Placement::Pane(input, _) => match input.try_command() {
+                Some(Command::Quit) => return Ok(()),
+                Some(Command::SetVisible(visible)) => set_node_visible(client, node, visible)?,
+                Some(_) => {}
+                None => {}
+            },
+            Placement::FullWindow => {
+                if crossterm::event::poll(Duration::ZERO)? {
+                    match crossterm::event::read()? {
+                        crossterm::event::Event::Key(key)
+                            if key.kind != crossterm::event::KeyEventKind::Release =>
+                        {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Placement::Inline => return Ok(()),
+        }
+        if take_target_change(client)? {
+            let geometry = TerminalGeometry::settled_presenter(client);
+            let display = placed_size(placement, width, height, zoom, geometry);
+            let (column, row) = placed_origin(placement, display, geometry);
+            update_full_window_surface(client, node, column, row, display.columns, display.rows)?;
+        }
+        std::thread::sleep(STILL_POLL_INTERVAL);
+    }
+}
+
+/// Applies pending target changes, reporting whether there were any.
+///
+/// # Errors
+///
+/// Returns `BrokenPipe` when the presenter closed the session.
+fn take_target_change(client: &mut VividClient) -> io::Result<bool> {
+    let deadline = Instant::now() + STILL_POLL_INTERVAL;
+    let mut changed = false;
+    while let Some(event) = client.take_event()? {
+        match event {
+            vivid_sdk::SessionEvent::TargetChanged(payload) => {
+                client.apply_target_changed(&payload)?;
+                changed = true;
+            }
+            vivid_sdk::SessionEvent::ConnectionClosed { diagnostic } => {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, diagnostic));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Ok(changed)
+}
+
+fn activate_and_finish_still_track(
+    session: &mut vivid_sdk::Session,
+    surface: &vivid_sdk::Surface,
+    track: &Track,
+    channel: Option<&TrackChannel>,
+    wait_for_presentation: bool,
+    after_presentation: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    session.wait_track(
+        track,
         TrackWaitCondition::MilestoneSet,
         Some(MILESTONE_OUTPUT_READY),
         timeout_us(PRESENTATION_TIMEOUT),
     )?;
-    client.activate_tracks(
-        &surface,
+    session.activate_tracks(
+        surface,
         &[SlotBinding {
             slot: track.configuration()?.slot,
             track_id: track.id(),
@@ -129,21 +401,38 @@ pub fn view(
         }],
         &RequestMetadata::default(),
     )?;
-    if !config.no_wait {
-        client.wait_track(
-            &track,
+    if let Some(channel) = channel {
+        // Retained stills finish with protocol EOS. Dropping this live channel as bare socket EOF
+        // marks the track lost at a terminating gateway, so its next projection goes blank.
+        channel.eos()?;
+    }
+    if wait_for_presentation {
+        session.wait_track(
+            track,
             TrackWaitCondition::MilestoneSet,
             Some(MILESTONE_PRESENTED),
             timeout_us(PRESENTATION_TIMEOUT),
         )?;
     }
-    client.verbose(format_args!(
-        "image surface {surface_id}: {} is {width}x{height}, presented at {}x{} cells",
-        path.display(),
-        display.columns,
-        display.rows
-    ));
-    Ok(())
+    // Terminal bytes and Vivid media can use independent transports (notably under vvssh). Do
+    // not clear the rows first and expose a blank rectangle while the image is still in flight.
+    after_presentation()
+}
+
+fn create_encoded_image_track(
+    session: &mut vivid_sdk::Session,
+    configuration: TrackConfiguration,
+    encoded: &[u8],
+) -> io::Result<(Track, Option<TrackChannel>)> {
+    let track = session.create_track(configuration, &RequestMetadata::default())?;
+    let channel = if track.connection_required()? {
+        let channel = session.open_track_channel(&track)?;
+        channel.send_image(encoded)?;
+        Some(channel)
+    } else {
+        None
+    };
+    Ok((track, channel))
 }
 
 fn image_surface(
@@ -176,7 +465,7 @@ fn image_surface(
 }
 
 fn encoded_image_track(
-    client: &VividClient,
+    client: &vivid_sdk::Session,
     surface: &vivid_sdk::Surface,
     encoding: u64,
     width: u32,
@@ -189,6 +478,7 @@ fn encoded_image_track(
         .checked_mul(u64::from(height))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "image pixels overflow"))?;
     Ok(TrackConfiguration {
+        direction: Default::default(),
         context_id: surface.context_id(),
         surface_id: surface.id(),
         track_id: client.allocate_id()?,
@@ -223,6 +513,7 @@ pub(crate) fn raster_track_configuration(
 ) -> io::Result<TrackConfiguration> {
     let (maximum_record_body, retained_pixel_charge) = raster_limits(width, height)?;
     Ok(TrackConfiguration {
+        direction: Default::default(),
         context_id: surface.context_id(),
         surface_id: surface.id(),
         track_id: session.allocate_id()?,
@@ -254,19 +545,27 @@ pub(crate) fn send_full_raster_frame(
     track: &vivid_sdk::Track,
     rgba: &[u8],
 ) -> io::Result<()> {
-    session
-        .open_track_channel(track)?
-        .send_raster(1, 1, rgba, false)?;
+    let channel = session.open_track_channel(track)?;
+    channel.send_raster(1, 1, rgba, false)?;
+    // The last channel handle shuts down both socket halves. Keep it alive
+    // until the presenter has consumed EOS and retained the still.
+    channel.eos()?;
+    session.wait_track(
+        track,
+        TrackWaitCondition::MilestoneSet,
+        Some(vivid_sdk::MILESTONE_EOS_ACCEPTED),
+        timeout_us(PRESENTATION_TIMEOUT),
+    )?;
     Ok(())
 }
 
 fn create_raster_track(
-    client: &mut VividClient,
+    client: &mut vivid_sdk::Session,
     surface: &vivid_sdk::Surface,
     width: u32,
     height: u32,
     rgba: &[u8],
-) -> io::Result<vivid_sdk::Track> {
+) -> io::Result<(Track, Option<TrackChannel>)> {
     let expected_length = usize::try_from(u64::from(width) * u64::from(height))
         .ok()
         .and_then(|pixels| pixels.checked_mul(4))
@@ -288,8 +587,9 @@ fn create_raster_track(
         ));
     }
     let track = client.create_track(configuration, &RequestMetadata::default())?;
-    send_full_raster_frame(client, &track, rgba)?;
-    Ok(track)
+    let channel = client.open_track_channel(&track)?;
+    channel.send_raster(1, 1, rgba, false)?;
+    Ok((track, Some(channel)))
 }
 
 fn decode_raster(
@@ -312,12 +612,14 @@ fn render_svg(path: &Path, encoded: &[u8]) -> io::Result<RasterImage> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SVG has no parent directory"))?
         .to_path_buf();
-    let tree = parse_svg_tree(encoded, &root, &root, 0).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("could not parse SVG: {error}"),
-        )
-    })?;
+    let tree = parse_svg_tree(encoded, &root, &root, 0, Arc::new(AssetBudget::default())).map_err(
+        |error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("could not parse SVG: {error}"),
+            )
+        },
+    )?;
     let size = tree.size().to_int_size();
     let width = size.width();
     let height = size.height();
@@ -338,20 +640,36 @@ fn parse_svg_tree(
     root: &Path,
     resource_directory: &Path,
     depth: u8,
-) -> Result<Tree, resvg::usvg::Error> {
-    let options = svg_options(root, resource_directory, depth);
-    Tree::from_data(encoded, &options)
+    budget: Arc<AssetBudget>,
+) -> io::Result<Tree> {
+    let expanded = expand_svg(encoded)?;
+    AssetBudget::charge(&budget.bytes, expanded.len() as u64, MAX_ENCODED_BYTES)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SVG asset budget exhausted"))?;
+    let options = Options {
+        resources_dir: Some(resource_directory.to_path_buf()),
+        ..Options::default()
+    };
+    let resolvers = svg_resolvers(root, resource_directory, depth, budget);
+    Tree::from_data(&expanded, &options, &resolvers).map_err(io::Error::other)
 }
 
-fn svg_options(root: &Path, resource_directory: &Path, depth: u8) -> Options<'static> {
+fn svg_resolvers(
+    root: &Path,
+    resource_directory: &Path,
+    depth: u8,
+    budget: Arc<AssetBudget>,
+) -> Resolvers<'static> {
     let confined_root = root.to_path_buf();
     let current_directory = resource_directory.to_path_buf();
-    let resolve_string = Box::new(move |href: &str, _options: &Options| {
+    let string_budget = budget.clone();
+    let resolve_string = Box::new(move |href: &str, _: &Options, _: &Resolvers<'_>| {
         if depth >= MAX_NESTED_SVG_DEPTH {
             return None;
         }
         let path = confined_resource_path(&confined_root, &current_directory, href)?;
-        let data = Arc::new(std::fs::read(&path).ok()?);
+        let data =
+            Arc::new(bounded_read(std::fs::File::open(&path).ok()?, MAX_ENCODED_BYTES).ok()?);
+        string_budget.encoded(&data)?;
         match image::guess_format(&data).ok() {
             Some(image::ImageFormat::Jpeg) => Some(ImageKind::JPEG(data)),
             Some(image::ImageFormat::Png) => Some(ImageKind::PNG(data)),
@@ -359,31 +677,44 @@ fn svg_options(root: &Path, resource_directory: &Path, depth: u8) -> Options<'st
             Some(image::ImageFormat::WebP) => Some(ImageKind::WEBP(data)),
             _ => {
                 let directory = path.parent()?;
-                parse_svg_tree(&data, &confined_root, directory, depth + 1)
-                    .ok()
-                    .map(ImageKind::SVG)
+                parse_svg_tree(
+                    &data,
+                    &confined_root,
+                    directory,
+                    depth + 1,
+                    string_budget.clone(),
+                )
+                .ok()
+                .map(ImageKind::SVG)
             }
         }
     });
-    Options {
-        resources_dir: Some(resource_directory.to_path_buf()),
-        image_href_resolver: ImageHrefResolver {
-            resolve_data: ImageHrefResolver::default_data_resolver(),
+    let data_root = root.to_path_buf();
+    let data_directory = resource_directory.to_path_buf();
+    Resolvers {
+        image_href: ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, options, resolvers| {
+                budget.encoded(&data)?;
+                if mime == "image/svg+xml" {
+                    if depth >= MAX_NESTED_SVG_DEPTH {
+                        return None;
+                    }
+                    return parse_svg_tree(
+                        &data,
+                        &data_root,
+                        &data_directory,
+                        depth + 1,
+                        budget.clone(),
+                    )
+                    .ok()
+                    .map(ImageKind::SVG);
+                }
+                ImageHrefResolver::default_data_resolver()(mime, data, options, resolvers)
+            }),
             resolve_string,
         },
-        fontdb: svg_font_database(),
-        ..Options::default()
+        font: &*SVG_FONTS,
     }
-}
-
-fn svg_font_database() -> Arc<resvg::usvg::fontdb::Database> {
-    SVG_FONT_DATABASE
-        .get_or_init(|| {
-            let mut database = resvg::usvg::fontdb::Database::new();
-            database.load_system_fonts();
-            Arc::new(database)
-        })
-        .clone()
 }
 
 fn confined_resource_path(root: &Path, current: &Path, href: &str) -> Option<std::path::PathBuf> {
@@ -434,14 +765,21 @@ fn timeout_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn display_size(width: u32, height: u32, zoom: f32, geometry: TerminalGeometry) -> DisplaySize {
+/// The cells an image takes in `geometry`'s drawable area, shrunk to fit and, with `upscale`,
+/// grown to fill it.
+fn display_size(
+    width: u32,
+    height: u32,
+    zoom: f32,
+    geometry: TerminalGeometry,
+    upscale: bool,
+) -> DisplaySize {
     let desired_width = (width as f64 * f64::from(zoom)).round().max(1.0);
     let desired_height = (height as f64 * f64::from(zoom)).round().max(1.0);
     let maximum_width = f64::from(geometry.drawable_width_px(FIT_MARGIN_COLS));
     let maximum_height = f64::from(geometry.drawable_height_px(FIT_MARGIN_ROWS));
-    let scale = (maximum_width / desired_width)
-        .min(maximum_height / desired_height)
-        .min(1.0);
+    let fit = (maximum_width / desired_width).min(maximum_height / desired_height);
+    let scale = if upscale { fit } else { fit.min(1.0) };
     let target_width = (desired_width * scale).round().clamp(1.0, maximum_width) as u32;
     let target_height = (desired_height * scale).round().clamp(1.0, maximum_height) as u32;
 
@@ -454,8 +792,34 @@ fn display_size(width: u32, height: u32, zoom: f32, geometry: TerminalGeometry) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::io::Cursor;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    use vivid_sdk::presenter::{MediaConfig, PresenterListener, SocketListener, VirtualVivid};
+    use vivid_sdk::testing::{ROOT_SECRET_HEX, Script, TargetKind, TestPresenter};
+
+    #[test]
+    fn input_and_asset_budgets_reject_before_unbounded_growth() {
+        assert!(bounded_read(&b"12345"[..], 4).is_err());
+        assert_eq!(bounded_read(&b"1234"[..], 4).unwrap(), b"1234");
+        let counter = AtomicU64::new(MAX_ASSET_PIXELS - 1);
+        assert!(AssetBudget::charge(&counter, 2, MAX_ASSET_PIXELS).is_none());
+        assert_eq!(counter.load(Ordering::Relaxed), MAX_ASSET_PIXELS - 1);
+    }
+
+    #[test]
+    fn compressed_svg_expansion_is_bounded() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..=MAX_SVG_BYTES / 8192 {
+            encoder.write_all(&[b' '; 8192]).unwrap();
+        }
+        let encoded = encoder.finish().unwrap();
+        assert!(encoded.len() < 100_000);
+        assert!(expand_svg(&encoded).is_err());
+    }
 
     static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -465,7 +829,7 @@ mod tests {
         fn new() -> Self {
             let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
-                .join(format!("vivi-svg-test-{}-{sequence}", std::process::id()));
+                .join(format!("vyu-svg-test-{}-{sequence}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -490,11 +854,245 @@ mod tests {
         render_svg(&path, source)
     }
 
+    fn test_producer(presenter: &TestPresenter) -> vivid_sdk::ProducerConfig {
+        vivid_sdk::ProducerConfig {
+            endpoint_control: Some(presenter.endpoint().to_owned()),
+            endpoint_realtime: Some(presenter.endpoint().to_owned()),
+            endpoint_bulk: Some(presenter.endpoint().to_owned()),
+            authentication: vivid_sdk::ProducerAuthentication::root_hex(ROOT_SECRET_HEX).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn encoded_image_channel_survives_activation_before_rows_are_reserved() {
+        let script = Script::new();
+        script.delay(
+            vivid_protocol::messages::WAIT_SATISFIED,
+            Duration::from_millis(50),
+        );
+        let presenter = TestPresenter::start_with(
+            TargetKind::Terminal {
+                columns: 80,
+                rows: 24,
+            },
+            script,
+        )
+        .unwrap();
+        let mut session = vivid_sdk::Session::connect(test_producer(&presenter)).unwrap();
+        let context_id = session.info().root_context_id;
+        let surface = session
+            .create_surface(
+                image_surface(context_id, 41, Path::new("image.png"), 1, 1),
+                &RequestMetadata::default(),
+            )
+            .unwrap();
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let encoded = encoded.into_inner();
+        let configuration =
+            encoded_image_track(&session, &surface, IMAGE_PNG, 1, 1, &encoded).unwrap();
+
+        let (track, channel) =
+            create_encoded_image_track(&mut session, configuration, &encoded).unwrap();
+        let started = Instant::now();
+        let mut rows_reserved_after = None;
+        activate_and_finish_still_track(
+            &mut session,
+            &surface,
+            &track,
+            channel.as_ref(),
+            true,
+            || {
+                rows_reserved_after = Some(started.elapsed());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            rows_reserved_after.unwrap() >= Duration::from_millis(80),
+            "row reservation ran before the delayed presentation acknowledgement"
+        );
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn clean_close_retains_encoded_image_through_nested_presenter() {
+        let listener = SocketListener::bind("tcp:127.0.0.1:0").unwrap();
+        let endpoint = listener.endpoint();
+        let presenter = VirtualVivid::start_eventless(listener, MediaConfig::default()).unwrap();
+        presenter.update_metrics(7, 80, 24, (8, 16));
+        let secret = presenter.issue_pane_capability(7).unwrap();
+        let mut producer = test_producer_endpoint(endpoint, &secret);
+        producer.producer_name = "vyu-image-retention-test".into();
+        let mut session = vivid_sdk::Session::connect(producer).unwrap();
+        let session_id = session.info().session_id;
+        let context_id = session.info().root_context_id;
+        let surface = session
+            .create_surface(
+                image_surface(context_id, 41, Path::new("image.png"), 1, 1),
+                &RequestMetadata::default(),
+            )
+            .unwrap();
+        let marker = session.anchor_marker(context_id, 43).unwrap();
+        presenter.observe_marker(7, &marker[2..marker.len() - 2], 2, 3, false);
+        session
+            .create_node(
+                &vivid_sdk::SceneNode {
+                    owning_context_id: context_id,
+                    node_id: 42,
+                    surface_context_id: surface.context_id(),
+                    surface_id: surface.id(),
+                    geometry: vec![
+                        (0, vivid_protocol::cbor::Value::Unsigned(2)),
+                        (1, vivid_protocol::cbor::Value::Unsigned(0)),
+                        (2, vivid_protocol::cbor::Value::Unsigned(0)),
+                        (3, vivid_protocol::cbor::Value::Unsigned(1_u64 << 32)),
+                        (4, vivid_protocol::cbor::Value::Unsigned(1_u64 << 32)),
+                        (5, vivid_protocol::cbor::Value::Unsigned(1)),
+                        (6, vivid_protocol::cbor::Value::Unsigned(context_id)),
+                        (7, vivid_protocol::cbor::Value::Unsigned(43)),
+                    ],
+                    fit: vivid_sdk::Fit::Contain,
+                    linear_sampling: true,
+                    z_index: 0,
+                    visible: true,
+                    opacity: u16::MAX,
+                    clip: None,
+                },
+                &RequestMetadata::default(),
+            )
+            .unwrap();
+
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let encoded = encoded.into_inner();
+        let configuration =
+            encoded_image_track(&session, &surface, IMAGE_PNG, 1, 1, &encoded).unwrap();
+        let (track, channel) =
+            create_encoded_image_track(&mut session, configuration, &encoded).unwrap();
+        // A real vvmux actor publishes the newly created source before awaiting decoder output.
+        presenter.projection_snapshot(&HashSet::from([7]));
+        activate_and_finish_still_track(
+            &mut session,
+            &surface,
+            &track,
+            channel.as_ref(),
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        session.close().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = presenter.projection_snapshot(&HashSet::from([7]));
+            if snapshot.sources.len() == 1 && snapshot.nodes.len() == 1 {
+                assert_eq!(snapshot.sources[0].key.producer, session_id);
+                assert!(snapshot.sources[0].retained.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "clean image completion disappeared from the nested projection"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn test_producer_endpoint(endpoint: String, secret: &str) -> vivid_sdk::ProducerConfig {
+        vivid_sdk::ProducerConfig {
+            endpoint_control: Some(endpoint.clone()),
+            endpoint_realtime: Some(endpoint.clone()),
+            endpoint_bulk: Some(endpoint),
+            authentication: vivid_sdk::ProducerAuthentication::root_hex(secret).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pane_image_is_placed_in_the_pane_starts_hidden_when_covered_and_is_removed() {
+        use vivid_protocol::cbor::Value;
+        use vivid_protocol::messages::{CREATE_NODE, DELETE_NODE, UPDATE_NODE};
+        let directory = TemporaryDirectory::new();
+        let path = directory.path().join("red.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([255, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let presenter = TestPresenter::start(100, 30).unwrap();
+        let session = vivid_sdk::Session::connect(test_producer(&presenter)).unwrap();
+        let mut client = VividClient::from_session(session);
+        let config = <Config as clap::Parser>::try_parse_from([
+            "vyu",
+            "--control-endpoint",
+            "unused",
+            "--preview",
+            "red.png",
+            "48",
+            "27",
+        ])
+        .unwrap();
+        let pane = Pane {
+            column: 52,
+            row: 2,
+            columns: 48,
+            rows: 27,
+        };
+        // Stdin already closed while the pane was covered: shown hidden, then removed.
+        let input = PaneInput::ended(false);
+        view_in(&config, &mut client, &path, Placement::Pane(&input, pane)).unwrap();
+        client.close().unwrap();
+
+        let observed = presenter.observed();
+        let geometry = |record: u16| {
+            let request = observed
+                .iter()
+                .find(|request| request.record_type == record)
+                .unwrap_or_else(|| panic!("no record {record}"));
+            let node = request
+                .payload
+                .iter()
+                .find_map(|(key, value)| match value {
+                    Value::Map(fields) if *key == 4 => Some(fields.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let cell = |key| {
+                node.iter()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v.as_u64())
+            };
+            (
+                cell(1).map(|x| x >> 32),
+                cell(2).map(|y| y >> 32),
+                cell(3).map(|w| w >> 32),
+            )
+        };
+        let (x, y, width) = geometry(CREATE_NODE);
+        let width = width.unwrap();
+        assert!(width < 48, "a small image is not stretched across the pane");
+        assert_eq!((x, y), (Some(52 + (48 - width) / 2), Some(2)));
+        assert!(
+            observed
+                .iter()
+                .any(|request| request.record_type == UPDATE_NODE)
+        );
+        assert!(
+            observed
+                .iter()
+                .any(|request| request.record_type == DELETE_NODE)
+        );
+    }
+
     #[test]
     fn natural_size_is_preserved_when_it_fits() {
         let geometry = TerminalGeometry::with_cell_size(120, 40, 10, 20);
         assert_eq!(
-            display_size(640, 360, 1.0, geometry),
+            display_size(640, 360, 1.0, geometry, false),
             DisplaySize {
                 columns: 64,
                 rows: 18
@@ -506,10 +1104,52 @@ mod tests {
     fn large_media_shrinks_to_terminal_margin() {
         let geometry = TerminalGeometry::with_cell_size(80, 24, 10, 20);
         assert_eq!(
-            display_size(1280, 720, 1.0, geometry),
+            display_size(1280, 720, 1.0, geometry, false),
             DisplaySize {
                 columns: 76,
                 rows: 22
+            }
+        );
+    }
+
+    #[test]
+    fn full_window_fills_the_screen_and_panes_keep_small_images_small() {
+        let geometry = TerminalGeometry::with_cell_size(80, 24, 10, 20);
+        let full = placed_size(Placement::FullWindow, 64, 36, 1.0, geometry);
+        assert_eq!(
+            full,
+            DisplaySize {
+                columns: 80,
+                rows: 23
+            }
+        );
+        assert_eq!(placed_origin(Placement::FullWindow, full, geometry), (0, 0));
+
+        let input = PaneInput::idle();
+        let pane = Pane {
+            column: 41,
+            row: 2,
+            columns: 38,
+            rows: 20,
+        };
+        let small = placed_size(Placement::Pane(&input, pane), 100, 100, 1.0, geometry);
+        assert_eq!(
+            small,
+            DisplaySize {
+                columns: 10,
+                rows: 5
+            }
+        );
+        assert_eq!(
+            placed_origin(Placement::Pane(&input, pane), small, geometry),
+            (55, 2)
+        );
+        let large = placed_size(Placement::Pane(&input, pane), 4000, 1000, 1.0, geometry);
+        assert_eq!(
+            large,
+            DisplaySize {
+                columns: 38,
+                rows: 5
             }
         );
     }
@@ -551,7 +1191,14 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="5000"/>"#,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("TooLarge"));
+        let size = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<vivid_protocol::media::SizeError>());
+        assert_eq!(
+            size,
+            Some(&vivid_protocol::media::SizeError::TooLarge),
+            "{error}"
+        );
     }
 
     #[test]
@@ -567,6 +1214,52 @@ mod tests {
         .unwrap();
 
         assert_eq!(image.rgba, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn svg_text_uses_system_fonts_in_root_and_nested_documents() {
+        use resvg::usvg::fontdb::{Database, Family, Query};
+
+        let mut fonts = Database::new();
+        fonts.load_system_fonts();
+        let default_font = Query {
+            families: &[Family::Serif],
+            ..Query::default()
+        };
+        if fonts.query(&default_font).is_none() {
+            eprintln!("skipped: no default system font is installed");
+            return;
+        }
+
+        let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text x="4" y="32" font-size="32">H</text></svg>"#;
+        let directory = TemporaryDirectory::new();
+        std::fs::write(directory.path().join("text.svg"), text).unwrap();
+        let encoded = text
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace('"', "%22");
+        let nest = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="{href}" width="40" height="40"/></svg>"#
+            )
+        };
+
+        for (source, document) in [
+            ("root", text.to_owned()),
+            ("file", nest("text.svg")),
+            ("data URL", nest(&format!("data:image/svg+xml,{encoded}"))),
+        ] {
+            let image = render_temporary_svg(&directory, document.as_bytes()).unwrap();
+            assert!(
+                image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] != 0),
+                "{source} text drew nothing"
+            );
+        }
     }
 
     #[test]

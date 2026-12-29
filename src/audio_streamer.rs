@@ -1,8 +1,9 @@
 use std::io;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use vivid_protocol::media::AudioPacket;
 use vivid_protocol::messages::{ERROR_TIMEOUT, LaneClass};
 use vivid_protocol::track::{KindConfiguration, TrackConfiguration, TrackMode};
@@ -16,12 +17,12 @@ use crate::cli::Config;
 use crate::client::{VividClient, catchup_delivery_rates};
 use crate::ffmpeg::{AudioDemuxer, AudioInfo};
 use crate::image_viewer::{raster_track_configuration, send_full_raster_frame};
-use crate::playback_ui::{Command, PlaybackTimeline, PlaybackUi};
+use crate::playback_ui::{Command, PaneInput, PlaybackTimeline, PlaybackUi};
 use crate::terminal_geometry::{
-    TerminalGeometry, place_full_window_surface, place_surface, reserve_rows,
-    resize_placed_surface, update_full_window_surface,
+    Pane, TerminalGeometry, place_full_window_surface, place_surface, reserve_rows,
+    resize_placed_surface, set_node_visible, update_full_window_surface,
 };
-use crate::video_player::{centered_origin, display_size, media_geometry};
+use crate::video_player::{Layout, display_size, effective_audio_gain};
 
 const INITIAL_BUFFER_US: u64 = 100_000;
 const MAXIMUM_LATENCY_US: u64 = 2_000_000;
@@ -38,13 +39,45 @@ pub fn play(
     client: &mut VividClient,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    play_in(config, client, path, None)
+}
+
+/// Plays one audio file, optionally inside a file manager's preview pane.
+///
+/// Pane input owns visibility and cancellation without taking over the terminal.
+///
+/// # Errors
+///
+/// Returns demuxing, transport, or presenter failures.
+pub fn play_in(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    preview: Option<(&PaneInput, Pane)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::client::require_timed_sync(client)?;
     let info = AudioDemuxer::inspect(path)?;
     let gain_available = client.supports(vivid_protocol::registry::AUDIO_GAIN);
-    let ui = PlaybackUi::enter(config, path, info.duration_us, gain_available, true)?;
+    let ui = match preview {
+        Some((input, _)) => Some(PlaybackUi::pane(input, info.duration_us)),
+        None => PlaybackUi::enter(
+            config,
+            path,
+            info.duration_us,
+            gain_available,
+            true,
+            Some(client.cancel_handle()),
+        )?,
+    };
 
     let geometry = TerminalGeometry::settled_presenter(client);
-    let layout = media_geometry(geometry, ui.is_some());
-    let (columns, rows) = display_size(BLANK_WIDTH, BLANK_HEIGHT, 1, 1, config.zoom, layout);
+    let layout = match preview {
+        Some((_, pane)) => Layout::Pane(pane),
+        None if ui.is_some() => Layout::FullWindow,
+        None => Layout::Inline,
+    };
+    let fit = layout.fit_geometry(geometry);
+    let (columns, rows) = display_size(BLANK_WIDTH, BLANK_HEIGHT, 1, 1, config.zoom, fit);
     let surface_id = client.allocate_id()?;
     let node_id = client.allocate_id()?;
     let context_id = client.info().root_context_id;
@@ -52,11 +85,11 @@ pub fn play(
         audio_surface(context_id, surface_id, path, BLANK_WIDTH, BLANK_HEIGHT),
         &RequestMetadata::default(),
     )?;
-    let (column, row) = centered_origin(layout, columns, rows);
-    let placed_node = if ui.is_some() {
-        place_full_window_surface(client, &surface, node_id, column, row, columns, rows)
-    } else {
+    let (column, row) = layout.origin(fit, columns, rows);
+    let placed_node = if layout == Layout::Inline {
         place_surface(client, &surface, node_id, columns, rows)
+    } else {
+        place_full_window_surface(client, &surface, node_id, column, row, columns, rows)
     };
     let placed_node = match placed_node {
         Ok(node) => node,
@@ -65,7 +98,7 @@ pub fn play(
             return Err(error.into());
         }
     };
-    if !config.is_dry_run() && ui.is_none() {
+    if !config.is_dry_run() && layout == Layout::Inline {
         reserve_rows(rows)?;
     }
     let mut pane = BlankPane {
@@ -74,8 +107,15 @@ pub fn play(
         row,
         columns,
         rows,
-        full_window: ui.is_some(),
+        layout,
     };
+    if let Some((input, _)) = preview
+        && !input.visible()
+        && let Err(error) = set_node_visible(client, &mut pane.node, false)
+    {
+        teardown_audio_surface(client, &surface, None, None, node_id);
+        return Err(error.into());
+    }
 
     // The blank frame is presentation only: a presenter that refuses the raster track still
     // plays the audio instead of failing the whole file.
@@ -90,7 +130,20 @@ pub fn play(
         }
     };
 
-    let track = match setup_audio_track(client, &surface, &info) {
+    if preview.is_some() && config.mute {
+        let result = hold_muted_preview(
+            config,
+            client,
+            &surface,
+            blank.as_ref(),
+            &mut pane,
+            ui.as_ref(),
+        );
+        teardown_audio_surface(client, &surface, None, blank.as_ref(), node_id);
+        return result.map_err(Into::into);
+    }
+
+    let mut track = match setup_audio_track(client, &surface, &info) {
         Ok(track) => track,
         Err(error) => {
             teardown_audio_surface(client, &surface, None, blank.as_ref(), node_id);
@@ -103,7 +156,7 @@ pub fn play(
         path,
         &info,
         &surface,
-        &track,
+        &mut track,
         &mut blank,
         &mut pane,
         ui.as_ref(),
@@ -121,7 +174,7 @@ struct BlankPane {
     row: u32,
     columns: u32,
     rows: u32,
-    full_window: bool,
+    layout: Layout,
 }
 
 impl BlankPane {
@@ -131,13 +184,13 @@ impl BlankPane {
         geometry: TerminalGeometry,
         zoom: f32,
     ) -> io::Result<()> {
-        let layout = media_geometry(geometry, self.full_window);
-        let size = display_size(BLANK_WIDTH, BLANK_HEIGHT, 1, 1, zoom, layout);
+        let fit = self.layout.fit_geometry(geometry);
+        let size = display_size(BLANK_WIDTH, BLANK_HEIGHT, 1, 1, zoom, fit);
         if size == (self.columns, self.rows) {
             return Ok(());
         }
-        if self.full_window {
-            (self.column, self.row) = centered_origin(layout, size.0, size.1);
+        if self.layout != Layout::Inline {
+            (self.column, self.row) = self.layout.origin(fit, size.0, size.1);
             update_full_window_surface(
                 client,
                 &mut self.node,
@@ -152,6 +205,45 @@ impl BlankPane {
         (self.columns, self.rows) = size;
         Ok(())
     }
+}
+
+/// Keeps a muted audio preview visible without opening an audio track or device.
+fn hold_muted_preview(
+    config: &Config,
+    client: &mut VividClient,
+    surface: &vivid_sdk::Surface,
+    blank: Option<&Track>,
+    pane: &mut BlankPane,
+    ui: Option<&PlaybackUi>,
+) -> io::Result<()> {
+    if let Some(track) = blank {
+        client.activate_tracks(
+            surface,
+            &[SlotBinding {
+                slot: track.configuration()?.slot,
+                track_id: track.id(),
+                expected_channel_generation: track.channel_generation(),
+                required_milestone: MILESTONE_OUTPUT_READY,
+            }],
+            &RequestMetadata::default(),
+        )?;
+    }
+    while !config.is_dry_run() {
+        let Some(ui) = ui else { return Ok(()) };
+        while let Some(command) = ui.try_command() {
+            match command {
+                Command::Quit => return Ok(()),
+                Command::SetVisible(visible) => set_node_visible(client, &mut pane.node, visible)?,
+                _ => {}
+            }
+        }
+        // Service transport events even while muted so a closed presenter ends the preview.
+        if let Some(geometry) = take_target_geometry(client, 0, false)? {
+            pane.resize(client, geometry, config.zoom)?;
+        }
+        thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
+    }
+    Ok(())
 }
 
 /// Creates the blank still-frame raster track and submits its single opaque frame, waiting for
@@ -185,7 +277,7 @@ fn blank_frame(width: u32, height: u32) -> io::Result<Vec<u8>> {
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blank frame size overflow"))?;
     let mut rgba = vec![0_u8; pixels];
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     Ok(rgba)
@@ -227,8 +319,62 @@ fn teardown_audio_surface(
     let _ = client.destroy_surface(surface, &RequestMetadata::default());
 }
 
+pub(crate) fn retire_audio_for_seek(
+    client: &mut vivid_sdk::Session,
+    track: &Track,
+) -> io::Result<()> {
+    client.pause(track)?;
+    client.advance_channel(
+        track,
+        vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY,
+        &RequestMetadata::default(),
+    )?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "native-media-testing"))]
+#[path = "audio_recovery_native_tests.rs"]
+pub(crate) mod native_recovery_tests;
+#[path = "audio_recovery.rs"]
+mod recovery;
+
 #[allow(clippy::too_many_arguments)]
 fn stream_with_controls(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    info: &AudioInfo,
+    surface: &vivid_sdk::Surface,
+    track: &mut Track,
+    blank: &mut Option<Track>,
+    pane: &mut BlankPane,
+    ui: Option<&PlaybackUi>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = recovery::PlaybackState::new();
+    loop {
+        let error = match stream_generations(
+            config, client, path, info, surface, track, blank, pane, ui, &mut state,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // A media error is recoverable only with the owner's authoritative hold.
+        // Baseline errors and failed control transports retain their normal outcome.
+        if !client.query_track(track).is_ok_and(|status| {
+            status
+                .playback_hold
+                .is_some_and(|hold| hold.recovery_required)
+        }) {
+            return Err(error);
+        }
+        if !recovery::recover(config, client, info, surface, track, pane, ui, &mut state)? {
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_generations(
     config: &Config,
     client: &mut VividClient,
     path: &Path,
@@ -238,32 +384,35 @@ fn stream_with_controls(
     blank: &mut Option<Track>,
     pane: &mut BlankPane,
     ui: Option<&PlaybackUi>,
+    state: &mut recovery::PlaybackState,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let origin_us = info.first_pts_us.unwrap_or(0);
-    let mut timeline = PlaybackTimeline::new(0);
-    let mut epoch = 1_u32;
-    let mut packet_id = 0_u64;
-    let mut volume_percent = 100_u32;
-    let mut generation = 0_u64;
-
+    let mut media_sender = crate::media_sender::MediaSender::new()?;
     'generation: loop {
-        if generation != 0 {
-            epoch = epoch
+        if state.generation != 0 {
+            state.epoch = state
+                .epoch
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("audio epoch exhausted"))?;
-            client.pause(track)?;
-            // Control and media use independent transports. Retire the old generation before
-            // publishing the replacement epoch so a delayed old packet cannot arrive after
-            // FLUSH while it still names the current generation and lose the track.
-            client.advance_channel(track, 1, &RequestMetadata::default())?;
-            client.flush(track, epoch)?;
+            // The previous iteration retired its generation before cancelling or dropping it.
+            client.flush(track, state.epoch)?;
         }
-        generation = generation.saturating_add(1);
-        let channel = client.open_track_channel(track)?;
-        let target_pts_us =
-            origin_us.saturating_add(i64::try_from(timeline.current_us()).unwrap_or(i64::MAX));
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("audio generation counter exhausted"))?;
+        let channel = std::sync::Arc::new(client.open_track_channel(track)?);
+        let target_pts_us = origin_us
+            .saturating_add(i64::try_from(state.timeline.current_us()).unwrap_or(i64::MAX));
+        let paused_primed = state.timeline.is_paused()
+            && track
+                .playback_hold()
+                .is_some_and(|hold| hold.recovery_required);
+        if paused_primed {
+            recovery::prime_paused(client, surface, track, blank.as_ref(), target_pts_us)?;
+        }
         let mut demuxer = AudioDemuxer::open(path)?;
-        if timeline.current_us() != 0 {
+        if state.timeline.current_us() != 0 {
             demuxer.seek_to_us(target_pts_us)?;
         }
         let mut started = false;
@@ -272,7 +421,7 @@ fn stream_with_controls(
 
         while let Some(packet) = demuxer.next_packet()? {
             loop {
-                if let Some(geometry) = take_target_geometry(client, track.id())? {
+                if let Some(geometry) = take_target_geometry(client, track.id(), false)? {
                     pane.resize(client, geometry, config.zoom)?;
                 }
                 if let Some(action) = handle_commands(
@@ -281,22 +430,34 @@ fn stream_with_controls(
                     ui,
                     pane,
                     config.zoom,
-                    &mut volume_percent,
-                    &mut timeline,
+                    &mut state.volume_percent,
+                    &mut state.muted,
+                    &mut state.timeline,
+                    &mut state.replacing,
+                    &mut state.hold_serial,
+                    &mut state.next_clock_poll,
                     origin_us,
                     started,
                     info.duration_us,
                 )? {
-                    channel.close()?;
                     match action {
-                        ControlAction::Seek(target) => {
-                            timeline.seek(target);
+                        ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                            if matches!(action, ControlAction::Recover(_)) {
+                                state.replacing = true;
+                            }
+                            if matches!(action, ControlAction::Seek(_)) {
+                                state.requested_seek = Some(target);
+                            }
+                            retire_audio_for_seek(client, track)?;
+                            channel.close()?;
+                            state.requested_seek = None;
+                            state.timeline.seek(target);
                             continue 'generation;
                         }
                         ControlAction::Quit => return Ok(()),
                     }
                 }
-                if !timeline.is_paused() || !started {
+                if !state.timeline.is_paused() || !started {
                     break;
                 }
                 thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
@@ -309,44 +470,108 @@ fn stream_with_controls(
             {
                 continue;
             }
-            packet_id = packet_id
+            state.packet_id = state
+                .packet_id
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("audio packet ID space exhausted"))?;
             packets_this_generation += 1;
-            channel.send_audio(AudioPacket {
-                epoch,
-                packet_id,
-                pts_us: packet.pts_us,
-                dts_us: packet.dts_us,
-                duration_us: packet.duration_us,
-                trim_start_samples: packet.trim_start_samples,
-                trim_end_samples: packet.trim_end_samples,
-                data: &packet.data,
-            })?;
-            buffered_us = buffered_us.saturating_add(packet.duration_us);
-            if !started && buffered_us >= INITIAL_BUFFER_US {
-                start_playback(
+            let packet_duration_us = packet.duration_us;
+            media_sender.audio(channel.clone(), state.epoch, state.packet_id, packet)?;
+            let mut transition = None;
+            let send_started = Instant::now();
+            let mut waiting_shown = false;
+            let result = media_sender.wait(|| {
+                if !waiting_shown && send_started.elapsed() >= Duration::from_secs(3) {
+                    waiting_shown = true;
+                    if let Some(ui) = ui {
+                        ui.set_message(if track.playback_hold().is_some_and(|hold| hold.held) {
+                            "Held — pane not visible"
+                        } else {
+                            "Waiting for presenter"
+                        });
+                        ui.redraw()?;
+                    }
+                }
+                let action = handle_commands(
                     client,
-                    surface,
                     track,
-                    blank,
-                    target_pts_us,
-                    INITIAL_BUFFER_US,
+                    ui,
+                    pane,
+                    config.zoom,
+                    &mut state.volume_percent,
+                    &mut state.muted,
+                    &mut state.timeline,
+                    &mut state.replacing,
+                    &mut state.hold_serial,
+                    &mut state.next_clock_poll,
+                    origin_us,
+                    started,
+                    info.duration_us,
                 )?;
+                if matches!(action, Some(ControlAction::Recover(_))) {
+                    state.replacing = true;
+                }
+                if let Some(ControlAction::Seek(target)) = action {
+                    state.requested_seek = Some(target);
+                }
+                if matches!(
+                    action,
+                    Some(ControlAction::Seek(_) | ControlAction::Recover(_))
+                ) {
+                    retire_audio_for_seek(client, track)?;
+                }
+                transition = action;
+                if transition.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "playback transition requested",
+                    ));
+                }
+                Ok(state.timeline.is_paused())
+            });
+            if let Some(action) = transition {
+                match action {
+                    ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                        if matches!(action, ControlAction::Recover(_)) {
+                            state.replacing = true;
+                        }
+                        state.requested_seek = None;
+                        state.timeline.seek(target);
+                        continue 'generation;
+                    }
+                    ControlAction::Quit => return Ok(()),
+                }
+            }
+            result??;
+            buffered_us = buffered_us.saturating_add(packet_duration_us);
+            if !started && buffered_us >= INITIAL_BUFFER_US {
+                if !paused_primed || !state.timeline.is_paused() {
+                    start_playback(
+                        client,
+                        surface,
+                        track,
+                        blank,
+                        target_pts_us,
+                        INITIAL_BUFFER_US,
+                    )?;
+                }
                 started = true;
-                if timeline.is_paused() {
-                    client.pause(track)?;
+                state.timeline.hold(true, None);
+                if state.timeline.is_paused() {
+                    if !paused_primed {
+                        client.pause(track)?;
+                    }
                 } else {
-                    timeline.started();
+                    state.timeline.started();
                 }
             }
             if let Some(ui) = ui {
-                ui.set_position_us(timeline.current_us());
+                ui.set_position_us(state.timeline.current_us());
                 ui.redraw()?;
             }
         }
         if packets_this_generation == 0 {
-            if generation == 1 {
+            if state.generation == 1 {
                 return Err(
                     io::Error::new(io::ErrorKind::UnexpectedEof, "audio has no packets").into(),
                 );
@@ -354,30 +579,32 @@ fn stream_with_controls(
             return Ok(());
         }
         if !started {
-            start_playback(
-                client,
-                surface,
-                track,
-                blank,
-                target_pts_us,
-                buffered_us.max(1),
-            )?;
+            if !paused_primed || !state.timeline.is_paused() {
+                start_playback(
+                    client,
+                    surface,
+                    track,
+                    blank,
+                    target_pts_us,
+                    buffered_us.max(1),
+                )?;
+            }
             started = true;
-            if timeline.is_paused() {
-                client.pause(track)?;
+            state.timeline.hold(true, None);
+            if state.timeline.is_paused() {
+                if !paused_primed {
+                    client.pause(track)?;
+                }
             } else {
-                timeline.started();
+                state.timeline.started();
             }
         }
         channel.eos()?;
         if config.no_wait {
             break;
         }
-        if ui.is_none() {
-            client.drain(track)?;
-        }
         loop {
-            let current = timeline.current_us();
+            let current = state.timeline.current_us();
             if let Some(ui) = ui {
                 ui.set_position_us(current.min(info.duration_us.unwrap_or(u64::MAX)));
                 ui.redraw()?;
@@ -388,19 +615,35 @@ fn stream_with_controls(
                 ui,
                 pane,
                 config.zoom,
-                &mut volume_percent,
-                &mut timeline,
+                &mut state.volume_percent,
+                &mut state.muted,
+                &mut state.timeline,
+                &mut state.replacing,
+                &mut state.hold_serial,
+                &mut state.next_clock_poll,
                 origin_us,
                 started,
                 info.duration_us,
             )? {
                 match action {
-                    ControlAction::Seek(target) => {
-                        timeline.seek(target);
+                    ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                        if matches!(action, ControlAction::Recover(_)) {
+                            state.replacing = true;
+                        }
+                        if matches!(action, ControlAction::Seek(_)) {
+                            state.requested_seek = Some(target);
+                        }
+                        retire_audio_for_seek(client, track)?;
+                        state.requested_seek = None;
+                        state.timeline.seek(target);
                         continue 'generation;
                     }
                     ControlAction::Quit => return Ok(()),
                 }
+            }
+            if state.timeline.is_paused() {
+                thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
+                continue;
             }
             match client.wait_track(
                 track,
@@ -409,19 +652,25 @@ fn stream_with_controls(
                 UI_POLL_TIMEOUT_US,
             ) {
                 Ok(_) => {
-                    if ui.is_some() {
-                        client.drain(track)?;
-                    }
+                    client.drain(track)?;
                     break 'generation;
                 }
-                Err(error) if presenter_code(&error) == Some(ERROR_TIMEOUT) => {}
+                Err(error)
+                    if matches!(
+                        presenter_code(&error),
+                        Some(ERROR_TIMEOUT | vivid_protocol::messages::ERROR_NOT_VISIBLE)
+                    ) =>
+                {
+                    thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
+                }
                 Err(error) => return Err(error.into()),
             }
         }
     }
     client.verbose(format_args!(
-        "audio track {}: EOS after {packet_id} packets",
-        track.id()
+        "audio track {}: EOS after {} packets",
+        track.id(),
+        state.packet_id
     ));
     Ok(())
 }
@@ -429,6 +678,7 @@ fn stream_with_controls(
 #[derive(Debug, Clone, Copy)]
 enum ControlAction {
     Seek(u64),
+    Recover(u64),
     Quit,
 }
 
@@ -440,21 +690,84 @@ fn handle_commands(
     pane: &mut BlankPane,
     zoom: f32,
     volume_percent: &mut u32,
+    muted: &mut bool,
     timeline: &mut PlaybackTimeline,
+    replacing: &mut bool,
+    hold_serial: &mut u64,
+    next_clock_poll: &mut Instant,
     origin_us: i64,
     started: bool,
     duration_us: Option<u64>,
 ) -> io::Result<Option<ControlAction>> {
-    let Some(ui) = ui else { return Ok(None) };
+    let restoring = track
+        .playback_hold()
+        .is_some_and(|hold| hold.recovery_required);
+    let available = !restoring
+        || (track.playback_hold().is_some_and(|hold| {
+            hold.reasons
+                & (vivid_protocol::timed::HOLD_DETACHED | vivid_protocol::timed::HOLD_DOWNSTREAM)
+                == 0
+        }) && client
+            .query_track(track)
+            .is_ok_and(|status| status.lifecycle != 6));
+    let control_started = started && available;
+    let mut resume = None;
+    if let Some(hold) = track.playback_hold()
+        && hold.serial > *hold_serial
+    {
+        *hold_serial = hold.serial;
+        if !hold.recovery_required {
+            *replacing = false;
+        }
+        let position = hold
+            .position
+            .map(|p| p.pts_us.saturating_sub(origin_us).max(0) as u64);
+        timeline.hold(hold.held || hold.recovery_required, position);
+        if let Some(ui) = ui {
+            ui.set_message(if hold.held {
+                "Held — pane not visible"
+            } else {
+                "Buffering"
+            });
+        }
+        if !hold.held && hold.recovery_required && !*replacing {
+            resume = Some(ControlAction::Recover(
+                position.unwrap_or_else(|| timeline.current_us()),
+            ));
+        }
+    }
+    if control_started
+        && resume.is_none()
+        && !timeline.is_paused()
+        && track.playback_hold().is_none_or(|hold| !hold.held)
+        && Instant::now() >= *next_clock_poll
+    {
+        *next_clock_poll = Instant::now() + Duration::from_millis(100);
+        let status = client.query_track(track)?;
+        if let Some(fields) = status.playback_state.as_ref()
+            && fields
+                .iter()
+                .any(|(key, value)| *key == 3 && value.as_u64() == Some(2))
+        {
+            let position = fields
+                .iter()
+                .find_map(|(key, value)| (*key == 4).then(|| value.as_i64()).flatten())
+                .map(|pts| pts.saturating_sub(origin_us).max(0) as u64);
+            timeline.hold(false, position);
+            timeline.started();
+        }
+    }
+    let Some(ui) = ui else { return Ok(resume) };
     while let Some(command) = ui.try_command() {
         match command {
             Command::TogglePause => {
                 if timeline.is_paused() {
-                    if started {
+                    if control_started {
                         let resume_pts_us = origin_us.saturating_add(
                             i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
                         );
-                        client.play(track, resume_pts_us, 1, MAXIMUM_LATENCY_US)?;
+                        crate::client::play(client, track, resume_pts_us, 1, MAXIMUM_LATENCY_US)?;
+                        timeline.hold(true, None);
                         timeline.resume();
                     } else {
                         timeline.unpause_before_start();
@@ -462,10 +775,16 @@ fn handle_commands(
                     ui.set_paused(false);
                     ui.set_message("Resumed");
                 } else {
-                    if started {
+                    if control_started {
                         client.pause(track)?;
                     }
                     timeline.pause();
+                    if control_started
+                        && let Some(position) =
+                            crate::playback_ui::paused_position(client, track, origin_us)?
+                    {
+                        timeline.seek(position);
+                    }
                     ui.set_paused(true);
                     ui.set_message("Paused");
                 }
@@ -491,10 +810,9 @@ fn handle_commands(
             Command::VolumeBy(delta) => {
                 let next = (*volume_percent as i32 + delta).clamp(0, 200) as u32;
                 if client.supports(vivid_protocol::registry::AUDIO_GAIN) {
-                    let gain = vivid_sdk::AudioGain::from_percent(next).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid volume")
-                    })?;
-                    client.set_audio_gain(track, gain)?;
+                    if available {
+                        client.set_audio_gain(track, effective_audio_gain(next, *muted))?;
+                    }
                     *volume_percent = next;
                     ui.set_volume_percent(Some(next));
                     ui.set_message(format!("Volume {next}%"));
@@ -504,14 +822,30 @@ fn handle_commands(
                 }
                 ui.redraw()?;
             }
-            Command::Resize(geometry) => {
+            Command::ToggleMute => {
+                if client.supports(vivid_protocol::registry::AUDIO_GAIN) {
+                    *muted = !*muted;
+                    if available {
+                        client
+                            .set_audio_gain(track, effective_audio_gain(*volume_percent, *muted))?;
+                    }
+                    ui.set_muted(*muted);
+                    ui.set_message(if *muted { "Muted" } else { "Unmuted" });
+                } else {
+                    ui.set_message("Mute unavailable on this presenter");
+                }
+                ui.redraw()?;
+            }
+            Command::Resize(grid) => {
+                let geometry = TerminalGeometry::for_resize(client, grid);
                 pane.resize(client, geometry, zoom)?;
                 ui.redraw()?;
             }
+            Command::SetVisible(visible) => set_node_visible(client, &mut pane.node, visible)?,
             Command::Quit => return Ok(Some(ControlAction::Quit)),
         }
     }
-    Ok(None)
+    Ok(resume)
 }
 
 /// Drains presenter events, applying target changes and failing on connection or audio-track
@@ -519,6 +853,7 @@ fn handle_commands(
 fn take_target_geometry(
     client: &mut VividClient,
     audio_track_id: u64,
+    recovering: bool,
 ) -> io::Result<Option<TerminalGeometry>> {
     let mut changed = false;
     while let Some(event) = client.take_event()? {
@@ -527,10 +862,16 @@ fn take_target_geometry(
                 client.apply_target_changed(&payload)?;
                 changed = true;
             }
-            SessionEvent::TrackLost { object_id, .. } if object_id == audio_track_id => {
+            SessionEvent::TrackLost { object_id, payload }
+                if object_id == audio_track_id && !recovering =>
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "presenter reported the audio track lost",
+                    payload
+                        .iter()
+                        .find_map(|(key, value)| (*key == 6).then(|| value.as_text()).flatten())
+                        .unwrap_or("presenter reported the audio track lost")
+                        .to_owned(),
                 ));
             }
             SessionEvent::ConnectionClosed { diagnostic } => {
@@ -605,13 +946,14 @@ fn start_playback(
     } else {
         client.activate_tracks(surface, &[audio_binding()], &RequestMetadata::default())?;
     }
-    client.play(track, start_pts_us, minimum_buffer_us, MAXIMUM_LATENCY_US)?;
-    client.wait_track(
+    crate::client::play(
+        client,
         track,
-        TrackWaitCondition::PlaybackStarted,
-        None,
-        timeout_us(PLAYBACK_TIMEOUT),
+        start_pts_us,
+        minimum_buffer_us,
+        MAXIMUM_LATENCY_US,
     )?;
+    // Admission leaves the physical clock buffering; keep the writer and UI serviced.
     Ok(())
 }
 
@@ -650,6 +992,10 @@ fn audio_surface(
     }
 }
 
+pub(crate) fn audio_window_bytes(maximum_record_body: u32) -> u64 {
+    u64::from(maximum_record_body) * 8
+}
+
 pub(crate) fn audio_track(
     client: &vivid_sdk::Session,
     surface: &vivid_sdk::Surface,
@@ -657,15 +1003,14 @@ pub(crate) fn audio_track(
 ) -> io::Result<TrackConfiguration> {
     let maximum_record_body = vivid_protocol::media::audio_body_len(info.max_access_unit_bytes)
         .map_err(io::Error::other)?;
-    let maximum_inflight_body_bytes = u64::from(maximum_record_body)
-        .saturating_mul(8)
-        .max(u64::from(maximum_record_body));
+    let maximum_inflight_body_bytes = audio_window_bytes(maximum_record_body);
     let (maximum_records_per_second, maximum_encoded_bits_per_second) = catchup_delivery_rates(
         client,
         info.maximum_records_per_second.max(1),
         info.maximum_encoded_bits_per_second.max(1),
     );
     Ok(TrackConfiguration {
+        direction: Default::default(),
         context_id: surface.context_id(),
         surface_id: surface.id(),
         track_id: client.allocate_id()?,
@@ -725,7 +1070,7 @@ mod tests {
         static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "vivi-audio-pane-{tag}-{}-{sequence}.wav",
+            "vyu-audio-pane-{tag}-{}-{sequence}.wav",
             std::process::id()
         ));
         fs::write(&path, crate::audio_player::pcm_wav()).unwrap();
@@ -1068,6 +1413,171 @@ mod tests {
     }
 
     #[test]
+    fn audio_previews_place_tracks_inside_the_pane_and_clean_up_on_closed_input() {
+        use clap::Parser;
+
+        let path = write_pcm_wav("preview");
+        for (muted, visible) in [(false, true), (false, false), (true, true)] {
+            let options = if muted { vec!["--mute"] } else { vec![] };
+            let config =
+                Config::try_parse_from(["vyu", "--preview"].into_iter().chain(options).chain([
+                    "audio.wav",
+                    "48",
+                    "20",
+                    "52",
+                    "2",
+                ]))
+                .unwrap();
+            let (_, rectangle) = config.preview_target().unwrap();
+            let presenter = TestPresenter::start(100, 30).unwrap();
+            let session = vivid_sdk::Session::connect(pane_producer(&presenter)).unwrap();
+            let mut client = VividClient::from_session(session);
+            let input = PaneInput::ended(visible);
+            play_in(&config, &mut client, &path, Some((&input, rectangle))).unwrap();
+            client.close().unwrap();
+
+            let observed = presenter.observed();
+            let tracks: Vec<_> = observed
+                .iter()
+                .filter(|r| r.record_type == messages::CREATE_TRACK)
+                .map(|r| {
+                    TrackConfiguration::decode(r.object_id, &Value::Map(r.payload.clone()), false)
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                tracks
+                    .iter()
+                    .any(|t| matches!(t.kind, KindConfiguration::Audio(_))),
+                !muted
+            );
+            assert!(
+                tracks
+                    .iter()
+                    .any(|t| matches!(t.kind, KindConfiguration::Raster(_)))
+            );
+            for track in &tracks {
+                assert!(
+                    observed
+                        .iter()
+                        .any(|r| r.record_type == messages::DESTROY_TRACK
+                            && r.object_id == track.track_id)
+                );
+            }
+            let nodes: Vec<_> = observed
+                .iter()
+                .filter(|r| matches!(r.record_type, messages::CREATE_NODE | messages::UPDATE_NODE))
+                .map(|r| SceneNode::decode(r.object_id, &Value::Map(r.payload.clone())).unwrap())
+                .collect();
+            assert!(!nodes.is_empty());
+            for node in &nodes {
+                let cell = |key| {
+                    node.geometry
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .unwrap()
+                        .1
+                        .as_u64()
+                        .unwrap()
+                        >> 32
+                };
+                assert!(cell(1) >= 52 && cell(1) + cell(3) <= 100);
+                assert!(cell(2) >= 2 && cell(2) + cell(4) <= 22);
+            }
+            assert_eq!(nodes.last().unwrap().visible, visible);
+            assert!(
+                observed
+                    .iter()
+                    .any(|r| r.record_type == messages::DELETE_NODE)
+            );
+            assert!(
+                observed
+                    .iter()
+                    .any(|r| r.record_type == messages::DESTROY_SURFACE)
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn muted_preview_handles_live_hide_show_and_quit_without_an_audio_device() {
+        use clap::Parser;
+
+        let path = write_pcm_wav("preview-visibility");
+        let config = Config::try_parse_from([
+            "vyu",
+            "--preview",
+            "--mute",
+            "audio.wav",
+            "48",
+            "20",
+            "52",
+            "2",
+        ])
+        .unwrap();
+        let (_, rectangle) = config.preview_target().unwrap();
+        let presenter = TestPresenter::start(100, 30).unwrap();
+        let producer = pane_producer(&presenter);
+        let input = PaneInput::idle();
+        let controller = PlaybackUi::pane(&input, None);
+        let audio_path = path.clone();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let session = vivid_sdk::Session::connect(producer).unwrap();
+            let mut client = VividClient::from_session(session);
+            let outcome = play_in(&config, &mut client, &audio_path, Some((&input, rectangle)))
+                .map_err(|error| error.to_string());
+            client.close().unwrap();
+            let _ = done.send(outcome);
+        });
+        let wait_visible = |visible| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let last = presenter.observed().into_iter().rfind(|r| {
+                    matches!(r.record_type, messages::CREATE_NODE | messages::UPDATE_NODE)
+                });
+                if last.is_some_and(|r| {
+                    SceneNode::decode(r.object_id, &Value::Map(r.payload))
+                        .unwrap()
+                        .visible
+                        == visible
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "audio pane visibility did not become {visible}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_visible(true);
+        controller.defer_command(Command::SetVisible(false));
+        wait_visible(false);
+        controller.defer_command(Command::SetVisible(true));
+        wait_visible(true);
+        controller.defer_command(Command::Quit);
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert!(
+            !presenter
+                .observed()
+                .iter()
+                .filter(|r| r.record_type == messages::CREATE_TRACK)
+                .any(|r| matches!(
+                    TrackConfiguration::decode(r.object_id, &Value::Map(r.payload.clone()), false)
+                        .unwrap()
+                        .kind,
+                    KindConfiguration::Audio(_)
+                ))
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn dry_run_audio_only_play_places_the_pane_and_terminates() {
         let path = write_pcm_wav("dry-run");
         let config = Config {
@@ -1081,6 +1591,9 @@ mod tests {
             trace_dir: None,
             verbose: false,
             no_wait: false,
+            fullscreen: false,
+            preview: false,
+            mute: false,
         };
         let mut client = VividClient::connect(&config).unwrap();
         play(&config, &mut client, &path).unwrap();

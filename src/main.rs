@@ -1,9 +1,12 @@
 mod audio_player;
 mod audio_streamer;
+#[cfg(test)]
+mod benchmark;
 mod cli;
 mod client;
 mod ffmpeg;
 mod image_viewer;
+mod media_sender;
 mod playback_ui;
 mod terminal_geometry;
 mod video_player;
@@ -29,7 +32,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("vivi: {error}");
+            eprintln!("vyu: {}", playback_ui::safe_text(&error.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -38,9 +41,21 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
     config.validate()?;
+    if config.preview {
+        let (file, pane) = config.preview_target()?;
+        let mut client = VividClient::connect(&config)?;
+        let result = preview(&config, &mut client, &file, pane);
+        // Closing stdin cancels native reads to end the preview promptly; that is a clean stop.
+        if result.is_err() && ffmpeg::native_io_cancelled() {
+            return Ok(());
+        }
+        result?;
+        return client.close().map_err(Into::into);
+    }
 
     let mut client = VividClient::connect(&config)?;
     for file in &config.files {
+        ffmpeg::reset_native_cancellation();
         let result = match media_hint(file) {
             MediaHint::Video => {
                 match video_player::play(&config, &mut client, file) {
@@ -72,10 +87,89 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
 
+        // A user's quit may interrupt a native read or an SDK operation before the coordinator
+        // consumes its queued command. Worker guards have already joined; this is a clean stop.
+        if result.is_err() && ffmpeg::native_io_cancelled() {
+            return Ok(());
+        }
         result?;
     }
 
     client.close()?;
+    Ok(())
+}
+
+/// Shows or plays `path` in a file manager's `pane` until stdin closes.
+///
+/// Unknown types are tried as image, video, then audio, including extensionless files.
+fn preview(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    pane: terminal_geometry::Pane,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let input = playback_ui::PaneInput::spawn()?;
+    let placement = image_viewer::Placement::Pane(&input, pane);
+    match media_hint(path) {
+        MediaHint::Video => {}
+        MediaHint::Audio => return loop_audio(config, client, path, &input, pane),
+        MediaHint::Unknown => match image_viewer::view_in(config, client, path, placement) {
+            Ok(()) => return Ok(()),
+            Err(image_error) if input.closed() => return Err(image_error),
+            Err(image_error) => {
+                return match loop_video(config, client, path, &input, pane) {
+                    Ok(()) => Ok(()),
+                    Err(video_error) if is_no_video_stream(video_error.as_ref()) => {
+                        loop_audio(config, client, path, &input, pane)
+                    }
+                    Err(video_error) => Err(std::io::Error::other(format!(
+                        "could not read {} as an image ({image_error}) or video ({video_error})",
+                        path.display()
+                    ))
+                    .into()),
+                };
+            }
+        },
+    }
+    match loop_video(config, client, path, &input, pane) {
+        Err(error) if is_no_video_stream(error.as_ref()) => {
+            loop_audio(config, client, path, &input, pane)
+        }
+        result => result,
+    }
+}
+
+/// Plays a video in `pane` again and again, until the file manager closes stdin.
+fn loop_video(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    input: &playback_ui::PaneInput,
+    pane: terminal_geometry::Pane,
+) -> Result<(), Box<dyn std::error::Error>> {
+    while !input.closed() {
+        video_player::play_in(config, client, path, Some((input, pane)))?;
+        if config.is_dry_run() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Loops audio without taking over terminal input or drawing outside the pane.
+fn loop_audio(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    input: &playback_ui::PaneInput,
+    pane: terminal_geometry::Pane,
+) -> Result<(), Box<dyn std::error::Error>> {
+    while !input.closed() {
+        play_audio_in(config, client, path, Some((input, pane)))?;
+        if config.is_dry_run() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -94,10 +188,23 @@ fn play_audio(
     client: &mut VividClient,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    play_audio_in(config, client, path, None)
+}
+
+fn play_audio_in(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    pane: Option<(&playback_ui::PaneInput, terminal_geometry::Pane)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if client.supports(crate::protocol::registry::TIMED_MEDIA) {
-        match audio_streamer::play(config, client, path) {
+        let result = match pane {
+            Some(_) => audio_streamer::play_in(config, client, path, pane),
+            None => audio_streamer::play(config, client, path),
+        };
+        match result {
             Ok(()) => return Ok(()),
-            Err(error) if std::env::var_os("VIVID_REMOTE").is_some() => {
+            Err(error) if !crate::client::local_audio_allowed() => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     format!("remote audio negotiation failed: {error}"),
@@ -111,14 +218,17 @@ fn play_audio(
             )),
         }
     }
-    if std::env::var_os("VIVID_REMOTE").is_some() {
+    if !crate::client::local_audio_allowed() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "remote audio requires a presenter supporting timed-media-v1",
         )
         .into());
     }
-    audio_player::play(config, path)?;
+    match pane {
+        Some((input, _)) => audio_player::play_in(config, path, Some(input))?,
+        None => audio_player::play(config, path)?,
+    }
     Ok(())
 }
 

@@ -16,13 +16,14 @@ pub fn stage_pkg_config_ffmpeg_runtime(link_paths: &[PathBuf]) {
 /// Put the native runtime beside Cargo's executable outputs.
 ///
 /// Windows resolves DLL imports before entering `main`. Without an app-local FFmpeg runtime,
-/// `vivi.exe` therefore exits through the system loader before it can print a useful diagnostic.
+/// `vyu.exe` therefore exits through the system loader before it can print a useful diagnostic.
 pub fn stage_ffmpeg_runtime(runtime_directory: &Path) {
     let out_directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     let profile_directory = out_directory
         .ancestors()
-        .nth(3)
-        .filter(|path| path.join("build").is_dir())
+        // Cargo can put the package name and hash in separate directories.
+        .find(|path| path.ends_with("build"))
+        .and_then(Path::parent)
         .unwrap_or_else(|| {
             panic!(
                 "unexpected Cargo OUT_DIR layout: {}",
@@ -32,7 +33,7 @@ pub fn stage_ffmpeg_runtime(runtime_directory: &Path) {
 
     let entries = fs::read_dir(runtime_directory).unwrap_or_else(|error| {
         panic!(
-            "Vivi media runtime directory {} is unavailable: {error}",
+            "Vyu media runtime directory {} is unavailable: {error}",
             runtime_directory.display()
         )
     });
@@ -77,13 +78,13 @@ pub fn stage_ffmpeg_runtime(runtime_directory: &Path) {
     ]) {
         assert!(
             present,
-            "Vivi requires {family} in {}",
+            "Vyu requires {family} in {}",
             runtime_directory.display()
         );
     }
     assert!(
         staged_dav1d,
-        "Vivi requires dav1d.dll in {}",
+        "Vyu requires dav1d.dll in {}",
         runtime_directory.display()
     );
 }

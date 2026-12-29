@@ -5,7 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vivid_protocol::resource::{Resource, TokenBucket};
-use vivid_sdk::{ProducerAuthentication, ProducerConfig, Session};
+use vivid_protocol::revision::ChannelGeneration;
+use vivid_sdk::{
+    ProducerAuthentication, ProducerConfig, Session, Track, TrackQueryHandle, TrackStatus,
+};
 
 use crate::cli::Config;
 use crate::protocol::registry::{
@@ -13,7 +16,10 @@ use crate::protocol::registry::{
 };
 
 pub struct VividClient {
+    // Drop the session first so closing its reader releases any pending status request.
     session: Session,
+    clock_observation: ClockObservation,
+    clock_query: Option<TrackQueryHandle>,
     verbose: bool,
     offline: bool,
 }
@@ -34,25 +40,181 @@ impl VividClient {
             return Err(error);
         }
         Ok(Self {
+            clock_query: session.track_query_handle(),
             session,
+            clock_observation: ClockObservation::default(),
             verbose: config.verbose,
             offline: config.is_dry_run(),
         })
     }
 
+    /// A client over an already connected session, for tests.
+    #[cfg(test)]
+    pub fn from_session(session: Session) -> Self {
+        Self {
+            clock_query: session.track_query_handle(),
+            session,
+            clock_observation: ClockObservation::default(),
+            verbose: false,
+            offline: false,
+        }
+    }
+
     pub fn verbose(&self, message: fmt::Arguments<'_>) {
         if self.verbose {
-            eprintln!("vivi: {message}");
+            eprintln!(
+                "vyu: {}",
+                crate::playback_ui::safe_text(&message.to_string())
+            );
         }
     }
 
     pub fn close(self) -> io::Result<()> {
-        self.session.close()
+        let cancel = self.session.cancel_handle();
+        let (done, finished) = std::sync::mpsc::channel();
+        let watchdog = thread::Builder::new()
+            .name("vyu-shutdown".into())
+            .spawn(move || {
+                if finished.recv_timeout(Duration::from_secs(2)).is_err() {
+                    cancel();
+                }
+            })?;
+        let result = self.session.close();
+        let _ = done.send(());
+        let _ = watchdog.join();
+        result
     }
 
     pub fn is_offline(&self) -> bool {
         self.offline
     }
+
+    pub fn invalidate_clock_observation(&mut self) {
+        self.clock_observation.binding = None;
+    }
+
+    /// Observe the presenter's running clock while the coordinator continues feeding video.
+    pub fn poll_clock_started(&mut self, track: &Track, epoch: u32) -> io::Result<bool> {
+        let binding = ClockBinding {
+            context: track.context_id(),
+            surface: track.surface_id(),
+            track: track.id(),
+            generation: track.channel_generation(),
+            epoch,
+            hold_serial: track.playback_hold().map(|hold| hold.serial),
+        };
+        let Some(query) = &self.clock_query else {
+            return Ok(binding.started(&self.session.query_track(track)?));
+        };
+        self.clock_observation.poll(binding, || {
+            let query = query.clone();
+            let track = track.clone();
+            thread::Builder::new()
+                .name("vyu-clock".into())
+                .spawn(move || query(&track).map(|status| binding.started(&status)))
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClockBinding {
+    context: u64,
+    surface: u64,
+    track: u64,
+    generation: ChannelGeneration,
+    epoch: u32,
+    hold_serial: Option<u64>,
+}
+
+impl ClockBinding {
+    fn started(self, status: &TrackStatus) -> bool {
+        status.context_id == self.context
+            && status.surface_id == self.surface
+            && status.track_id == self.track
+            && status.channel_generation == self.generation
+            && status.media_epoch == self.epoch
+            && status.playback_hold.as_ref().map(|hold| hold.serial) == self.hold_serial
+            && status.playback_state.as_ref().is_some_and(|state| {
+                // Playback state key 3 reports the physical clock and key 5 its media epoch.
+                let value = |key| {
+                    state
+                        .iter()
+                        .find(|(id, _)| *id == key)
+                        .and_then(|(_, v)| v.as_u64())
+                };
+                value(3) == Some(2) && value(5) == Some(u64::from(self.epoch))
+            })
+    }
+}
+
+#[derive(Default)]
+struct ClockObservation {
+    binding: Option<ClockBinding>,
+    worker: Option<thread::JoinHandle<io::Result<bool>>>,
+}
+
+impl ClockObservation {
+    fn poll(
+        &mut self,
+        binding: ClockBinding,
+        spawn: impl FnOnce() -> io::Result<thread::JoinHandle<io::Result<bool>>>,
+    ) -> io::Result<bool> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return Ok(false);
+        }
+        if let Some(worker) = self.worker.take() {
+            let result = worker
+                .join()
+                .map_err(|_| io::Error::other("clock observation worker panicked"))?;
+            if self.binding.take() == Some(binding) {
+                return result;
+            }
+        }
+        self.worker = Some(spawn()?);
+        self.binding = Some(binding);
+        Ok(false)
+    }
+}
+
+impl Drop for ClockObservation {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub fn play(
+    client: &mut Session,
+    track: &vivid_sdk::Track,
+    start_pts_us: i64,
+    minimum_buffer_us: u64,
+    maximum_latency_us: u64,
+) -> io::Result<()> {
+    client.play_with(
+        track,
+        vivid_sdk::PlayOptions {
+            start_pts_us,
+            minimum_buffer_us,
+            maximum_latency_us,
+            start_policy: vivid_sdk::StartPolicy::Synchronized,
+            hold_serial: track.playback_hold().map(|hold| hold.serial),
+        },
+    )
+}
+
+pub fn require_timed_sync(client: &Session) -> io::Result<()> {
+    if client.supports(vivid_protocol::registry::TIMED_MEDIA_SYNC) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "timed playback requires timed-media-sync-v1 on every terminating presenter",
+    ))
 }
 
 impl Deref for VividClient {
@@ -166,7 +328,7 @@ pub fn producer_config(config: &Config) -> ProducerConfig {
         endpoint_realtime: config.realtime_endpoint.clone(),
         endpoint_bulk: config.bulk_endpoint.clone(),
         authentication: ProducerAuthentication::RootFromEnvironment,
-        producer_name: "vivi".into(),
+        producer_name: "vyu".into(),
         producer_version: env!("CARGO_PKG_VERSION").into(),
         target_profile: TERMINAL_SURFACE.into(),
         required_profiles: vec![
@@ -176,7 +338,10 @@ pub fn producer_config(config: &Config) -> ProducerConfig {
             TIMED_MEDIA.into(),
             CORE_CONTROL.into(),
         ],
-        optional_profiles: vec![AUDIO_GAIN.into()],
+        optional_profiles: vec![
+            AUDIO_GAIN.into(),
+            vivid_protocol::registry::TIMED_MEDIA_SYNC.into(),
+        ],
         dry_run: config.dry_run,
         trace_dir: config.trace_dir.clone(),
         ..ProducerConfig::default()
@@ -186,8 +351,56 @@ pub fn producer_config(config: &Config) -> ProducerConfig {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn delayed_clock_reply_cannot_start_a_new_play_or_generation() {
+        let first = ClockBinding {
+            context: 1,
+            surface: 2,
+            track: 3,
+            generation: ChannelGeneration::ONE,
+            epoch: 1,
+            hold_serial: None,
+        };
+        for replacement in [first, ClockBinding { epoch: 2, ..first }] {
+            let mut observation = ClockObservation::default();
+            let (release, wait) = mpsc::channel();
+            assert!(
+                !observation
+                    .poll(first, || Ok(thread::spawn(move || {
+                        wait.recv().unwrap();
+                        Err(io::Error::other("retired clock"))
+                    })))
+                    .unwrap()
+            );
+            if replacement == first {
+                // PAUSE followed by PLAY can reuse the same binding.
+                observation.binding = None;
+            }
+            assert!(
+                !observation
+                    .poll(replacement, || panic!("second query in flight"))
+                    .unwrap()
+            );
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut started = 0;
+            while !observation
+                .poll(replacement, || {
+                    started += 1;
+                    Ok(thread::spawn(|| Ok(true)))
+                })
+                .unwrap()
+            {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert_eq!(started, 1);
+        }
+    }
 
     #[test]
     fn timed_delivery_asks_for_catch_up_headroom_within_the_session_contract() {
@@ -242,7 +455,42 @@ mod tests {
             trace_dir: None,
             verbose: false,
             no_wait: false,
+            fullscreen: false,
+            preview: false,
+            mute: false,
         };
         producer_config(&config).validate().unwrap();
+    }
+}
+
+/// A persistent gateway may be reattached from another host. Its process environment cannot
+/// establish output locality; an explicit user override is required to open a local device there.
+pub fn local_audio_allowed() -> bool {
+    audio_fallback_policy(
+        std::env::var("VIVID_AUDIO_FALLBACK").ok().as_deref(),
+        std::env::var_os("VIVID_REMOTE").is_some(),
+        std::env::var_os("VVMUX_SESSION").is_some(),
+    )
+}
+
+fn audio_fallback_policy(policy: Option<&str>, remote: bool, gateway: bool) -> bool {
+    match policy {
+        Some("allow") => true,
+        Some(_) => false,
+        None => !remote && !gateway,
+    }
+}
+
+#[cfg(test)]
+mod audio_policy_tests {
+    use super::*;
+    #[test]
+    fn fallback_requires_explicit_locality_in_persistent_gateways() {
+        assert!(audio_fallback_policy(None, false, false));
+        assert!(!audio_fallback_policy(None, true, false));
+        assert!(!audio_fallback_policy(None, false, true));
+        assert!(!audio_fallback_policy(Some("deny"), false, false));
+        assert!(!audio_fallback_policy(Some("typo"), false, false));
+        assert!(audio_fallback_policy(Some("allow"), true, true));
     }
 }
